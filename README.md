@@ -16,15 +16,15 @@ Such directories mostly **cannot shrink back** even after their contents are cle
 
 The program identifies these directories using **calibration** — it creates files (in order, up to a fixed budget) in a temporary directory on the target filesystem and fits a line to how the directory's inode size grows, recovering that filesystem's marginal bytes-per-entry cost and fixed overhead. Calibration is deterministic: repeated runs on the same filesystem produce the same ratio.
 
-It then uses that ratio to **estimate** each directory's entry count from a single `O(1)` `stat`, so it can decide whether to descend a directory or **skip** an entire subtree — without ever performing the expensive full directory read that would freeze the process on a black hole. Crucially, every directory it *does* descend into is reported with its **exact** entry count, harvested for free from the traversal the walk already performs; the size estimate is reserved for the skip decision and for reporting the skipped subtrees (as a size-based upper bound, since a directory's size is its high-water mark). While many tools exist to scan filesystems (`find`, `du`, `ncdu`, etc.), none of them use heuristics to skip expensive lookups because they are designed for **full accuracy**. This tool is instead designed to use heuristics and alert on problems **without getting stuck** on the very directories it is trying to find.
+It then uses that ratio to **estimate** each directory's entry count from a single `O(1)` `stat`, so it can decide whether to descend a directory or **skip** an entire subtree — without ever performing the expensive full directory read that would freeze the process on a black hole. Crucially, every directory it *does* descend into is reported with its **exact** entry count, harvested for free from the traversal the walk already performs; the size estimate is reserved for the skip decision and for reporting the skipped subtrees (as a size-based estimate: past deletions and names longer than the calibrated ones inflate it, shorter names deflate it). While many tools exist to scan filesystems (`find`, `du`, `ncdu`, etc.), none of them use heuristics to skip expensive lookups because they are designed for **full accuracy**. This tool is instead designed to use heuristics and alert on problems **without getting stuck** on the very directories it is trying to find.
 
-By default, the program **does not follow symlinks** (use `-f` to enable). Calibration needs **read/write permissions** to create temporary files and measure the resulting inode size; a **read-only filesystem is skipped** (scanned without size-based flagging) rather than treated as an error. When crossing mount points (`-m`/`--cross-filesystem`), **each filesystem is calibrated separately**, since per-entry geometry differs across filesystem types.
+By default, the program **does not follow symlinks** (use `-f` to enable). Calibration needs **read/write permissions** to create temporary files and measure the resulting inode size; a filesystem that **cannot be calibrated** (read-only, no permission, out of inodes) falls back to a built-in bytes-per-entry ratio for ext2/3/4, XFS, btrfs, ZFS, tmpfs and APFS; on any other type it is scanned without size-based flagging, so large directories there are read in full. When crossing mount points (`-m`/`--cross-filesystem`), **each filesystem is calibrated separately**, since per-entry geometry differs across filesystem types. A filesystem is calibrated at most once per run, however many `<PATH>`s share it.
 
 ![Demo](demo.gif)
 
 ## Caveats
 
-- Calibration needs read/write privileges on each filesystem being tested: a temporary directory of small files is created and cleaned up afterwards. Read-only filesystems are skipped automatically (no flagging there), and with `-i` a fixed ratio is used and nothing is written.
+- Calibration needs read/write privileges on each filesystem being tested: a temporary directory of small files is created and cleaned up afterwards. Where that is impossible a built-in ratio for the filesystem type is used, and with `-i` a fixed ratio is used and nothing is written.
 - Accurate mode (`-a`) only changes how *blacklisted* (skipped) directories are reported — it reads them in full to get an exact count, which can stall the process on a true black hole. Directories that are scanned are already counted exactly without it.
 
 ## Usage
@@ -57,7 +57,7 @@ Options:
 
 **Accurate mode** (`-a`) only affects directories that are *blacklisted and skipped*: instead of reporting them from the size estimate, it reads them in full (`readdir`) to get an exact count. Be aware this is exactly the operation that can stall the process for extended periods on a true black hole. Directories that are actually scanned are already reported with exact counts, so `-a` is rarely needed.
 
-**One-filesystem mode** (`-o`) prevents the scan from descending into mounted filesystems, similar to `find -xdev`. It is enabled by default, so `-o` is only ever explicit. Passing `-m`/`--cross-filesystem` instead scans across mount points; each distinct filesystem encountered is then calibrated separately (or skipped if read-only), and its calibration is cached for the rest of the scan.
+**One-filesystem mode** (`-o`) prevents the scan from descending into mounted filesystems, similar to `find -xdev`. It is enabled by default, so `-o` is only ever explicit. Passing `-m`/`--cross-filesystem` instead scans across mount points; each distinct filesystem encountered is then calibrated separately, and its calibration is cached for the rest of the run. btrfs subvolumes and tmpfs mounts share one calibration per type.
 
 **Deep trees** past `PATH_MAX` are still traversed on Unix: the walker descends component-by-component from the scan root's file descriptor when a full path becomes unusable. Directories that cannot be stat'ed or opened (permissions, races) are counted and summarised at the end of each scan.
 
@@ -67,7 +67,7 @@ Options:
 
 Setting `-p 0` disables periodic status updates.
 
-**Path handling**: a `<PATH>` nested inside an earlier one is skipped rather than scanned twice. `<PATH>` and `-s` values are normalised (symlinks resolved); matching is literal, so under `-f` a directory reached through a symlink is excluded by the path it was reached through, not the link's target. SIGINT/SIGTERM stop gracefully at the next opportunity (a second registered signal exits immediately); SIGQUIT keeps its default core-dump action.
+**Path handling**: a `<PATH>` nested inside an earlier one is skipped rather than scanned twice, unless it sits on a separate mount that the earlier scan did not cross. `<PATH>` and `-s` values are normalised (symlinks resolved); matching is literal, so under `-f` a directory reached through a symlink is excluded by the path it was reached through, not the link's target. SIGINT/SIGTERM/SIGHUP and a closed stdout (`| head`) stop gracefully at the next opportunity, removing calibration files and exiting with 128+signo (a further SIGINT or SIGTERM exits immediately); SIGQUIT keeps its default core-dump action.
 
 ## Benchmarks
 

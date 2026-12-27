@@ -6,21 +6,19 @@ use std::fs::Metadata;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashSet;
 use human_format::Formatter;
 use indicatif::{HumanBytes, ProgressBar};
 use owo_colors::OwoColorize;
-use tempfile::TempDir;
 
 use crate::args::Args;
-use crate::calibrate::{self, Calibration};
-use crate::progress;
+use crate::calibrate::{self, Calibration, Calibrator};
+use crate::{outln, progress};
 
 mod engine;
 
@@ -38,80 +36,24 @@ pub const BLACKLIST_COUNT: u64 = 100_000;
 /// Default seconds between progress updates.
 pub const STATUS_SECONDS: u64 = 20;
 
-/// Resolves the right `Calibration` per directory's filesystem, since per-entry
+/// Picks the `Calibration` for a directory's filesystem, since per-entry
 /// geometry differs per fs. The scan-root fs uses the up-front `root` with no
-/// locking (the common path); other filesystems — crossed only when
-/// `--one-filesystem` is off — are calibrated on first encounter and cached.
+/// locking (the common path); others are crossed only when `--one-filesystem`
+/// is off.
 struct CalContext<'a> {
     root_dev: u64,
     root: Calibration,
-    foreign: Mutex<AHashMap<u64, Calibration>>,
-    shutdown: &'a Arc<AtomicBool>,
-    args: &'a Args,
-    // Clone of the scan spinner; suspended while a foreign filesystem is
-    // calibrated so its messages and own spinner aren't clobbered.
+    calibrator: &'a Calibrator<'a>,
+    // Clone of the scan spinner, paused while a foreign fs is calibrated.
     scan_pb: ProgressBar,
 }
 
 impl CalContext<'_> {
-    /// Calibration for `dev`, calibrating `sample_path`'s filesystem in place on
-    /// first encounter. Precondition: gate behind the filesystem-boundary check
-    /// so a foreign filesystem that would be skipped is never written to.
     fn resolve(&self, dev: u64, sample_path: &Path) -> Calibration {
         if dev == self.root_dev {
             return self.root;
         }
-        let mut foreign = self.foreign.lock().unwrap();
-        if let Some(&cal) = foreign.get(&dev) {
-            return cal;
-        }
-        let cal = self.calibrate(sample_path);
-        foreign.insert(dev, cal);
-        cal
-    }
-
-    /// Calibrates the filesystem holding `sample_path` in a temp dir there. A
-    /// fixed `-i` ratio short-circuits without touching the filesystem; an
-    /// unwritable filesystem or a failed calibration disables flagging for it.
-    /// The scan spinner is paused for the duration so calibration's own output
-    /// (start/done lines) renders cleanly.
-    fn calibrate(&self, sample_path: &Path) -> Calibration {
-        if self.args.size_inode_ratio > 0 {
-            return Calibration {
-                per_entry: self.args.size_inode_ratio,
-                overhead: 0,
-            };
-        }
-
-        self.scan_pb.suspend(|| {
-            if calibrate::is_read_only(sample_path) {
-                println!(
-                    "Skipping calibration on read-only filesystem at {}; \
-                     size-based flagging disabled there",
-                    sample_path.display()
-                );
-                return Calibration::DISABLED;
-            }
-
-            let tmp = match TempDir::new_in(sample_path) {
-                Ok(t) => t,
-                Err(e) => {
-                    println!(
-                        "Warning: cannot calibrate filesystem at {} ({e}); \
-                         size-based flagging disabled there",
-                        sample_path.display()
-                    );
-                    return Calibration::DISABLED;
-                }
-            };
-            calibrate::get_inode_ratio(
-                tmp.path(),
-                sample_path,
-                self.shutdown,
-                self.args,
-            )
-            .unwrap_or(Calibration::DISABLED)
-        })
+        self.calibrator.resolve(dev, sample_path, &self.scan_pb)
     }
 }
 
@@ -123,7 +65,8 @@ pub fn parallel_search(
     path: &Path,
     path_metadata: &Metadata,
     calibration: Calibration,
-    shutdown_walk: &Arc<AtomicBool>,
+    calibrator: &Calibrator,
+    shutdown_walk: &AtomicBool,
     args: &Args,
     skip_path: &AHashSet<PathBuf>,
 ) -> u64 {
@@ -148,7 +91,7 @@ pub fn parallel_search(
                 Err(mpsc::RecvTimeoutError::Timeout)
             ) {
                 let count = dir_count.load(Ordering::Relaxed);
-                println!(
+                outln!(
                     "Processed {} directories so far, next update in {} seconds",
                     count.to_string().green(),
                     sleep_delay
@@ -161,17 +104,21 @@ pub fn parallel_search(
     let cal = CalContext {
         root_dev: crate::compat::dev(path_metadata),
         root: calibration,
-        foreign: Mutex::new(AHashMap::new()),
-        shutdown: shutdown_walk,
-        args,
+        calibrator,
         scan_pb: scan_pb.clone(),
     };
     let classify = |info: engine::DirInfo| {
         classify_dir(&info, &cal, args, skip_path, &dir_count)
     };
-    let report = |path: &Path, ino: u64, size: u64, entries: u64| {
-        report_dir(path, ino, size, entries, args);
-    };
+    let report =
+        |path: &Path, ino: u64, size: u64, entries: u64, complete: bool| {
+            let count = if complete {
+                Count::Exact(entries)
+            } else {
+                Count::AtLeast(entries)
+            };
+            report_dir(path, ino, size, count, args);
+        };
 
     let stats = engine::WalkStats::default();
     engine::walk_dirs(
@@ -201,7 +148,7 @@ pub fn parallel_search(
     let read_errors = stats.read_errors.load(Ordering::Relaxed);
     let dropped = stat_errors + open_errors + read_errors;
     if dropped > 0 {
-        println!(
+        outln!(
             "Note: {dropped} directories could not be fully examined \
              ({stat_errors} stat failures, {open_errors} open failures, \
              {read_errors} read failures mid-enumeration; permissions or \
@@ -210,7 +157,7 @@ pub fn parallel_search(
     }
     let loop_hits = stats.loop_hits.load(Ordering::Relaxed);
     if loop_hits > 0 {
-        println!(
+        outln!(
             "Note: {loop_hits} filesystem loops detected (bind mounts or \
              symlink cycles), cyclic paths were skipped"
         );
@@ -239,7 +186,7 @@ fn classify_dir(
 
     // User-excluded dirs, typically virtual filesystems (/proc, /sys, /dev).
     if !skip_path.is_empty() && skip_path.contains(full_path) {
-        println!(
+        outln!(
             "Skipping further scan at {} as requested",
             full_path.display()
         );
@@ -249,7 +196,7 @@ fn classify_dir(
 
     // Don't cross mount points when confined to one filesystem.
     if args.one_filesystem && info.dev != cal.root_dev {
-        println!(
+        outln!(
             "Identified filesystem boundary at {}, filesystem {}, skipping (use -m/--cross-filesystem to cross)",
             full_path.display(),
             calibrate::fs_type_name(full_path)
@@ -273,21 +220,21 @@ fn classify_dir(
         info.size.saturating_sub(calibration.overhead) / calibration.per_entry;
 
     if approx_files > args.blacklist_threshold {
-        let (count, exact) = if args.accurate {
+        let count = if args.accurate {
             match info.count_entries() {
-                Ok(n) => (n, true),
+                Ok(n) => Count::Exact(n),
                 Err(e) => {
-                    println!(
+                    outln!(
                         "Warning: unable to get exact count for {}, using estimate: {e}",
                         full_path.display()
                     );
-                    (approx_files, false)
+                    Count::Estimate(approx_files)
                 }
             }
         } else {
-            (approx_files, false)
+            Count::Estimate(approx_files)
         };
-        print_offender(full_path, info.ino, info.size, count, exact, true);
+        print_offender(full_path, info.ino, info.size, count, true);
 
         return engine::Decision::Skip;
     }
@@ -314,46 +261,73 @@ fn offender_tier(count: u64, alert: u64, blacklist: u64) -> Option<Tier> {
     }
 }
 
-/// Reports a descended directory on its **exact** live entry count, harvested
-/// for free from the enumeration the walk already performs. Red above the
-/// blacklist threshold, yellow above the alert threshold, silent below. Judging
-/// the alert tier on truth rather than the estimate is what stops size-inflated
+/// How well a directory's entry count is known, so a report never passes off
+/// one kind for another.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Count {
+    Exact(u64),
+    /// Enumeration was interrupted or failed part-way.
+    AtLeast(u64),
+    /// Derived from the directory's size; off in either direction. Names longer
+    /// than calibrated ones or past deletions inflate it, shorter names deflate.
+    Estimate(u64),
+}
+
+impl Count {
+    fn value(self) -> u64 {
+        match self {
+            Self::Exact(n) | Self::AtLeast(n) | Self::Estimate(n) => n,
+        }
+    }
+}
+
+/// Reports a descended directory on its live entry count, harvested for free
+/// from the enumeration the walk already performs. Red above the blacklist
+/// threshold, yellow above the alert threshold, silent below. Judging the alert
+/// tier on truth rather than the estimate is what stops size-inflated
 /// directories — e.g. ones whose blocks never shrank after deletions — from
 /// raising false alarms.
-fn report_dir(path: &Path, ino: u64, size: u64, entries: u64, args: &Args) {
-    let Some(tier) =
-        offender_tier(entries, args.alert_threshold, args.blacklist_threshold)
-    else {
+fn report_dir(path: &Path, ino: u64, size: u64, count: Count, args: &Args) {
+    let Some(tier) = offender_tier(
+        count.value(),
+        args.alert_threshold,
+        args.blacklist_threshold,
+    ) else {
         return;
     };
-    print_offender(path, ino, size, entries, true, tier == Tier::Blacklist);
+    print_offender(path, ino, size, count, tier == Tier::Blacklist);
 }
 
 /// Prints a flagged directory, coloured red for a blacklist hit or yellow for
-/// an alert. An `exact` count prints as-is; an estimate is labelled an upper
-/// bound, since a directory's size is its high-water mark and can exceed the
-/// live count.
-#[allow(clippy::cast_precision_loss)]
+/// an alert.
 fn print_offender(
     full_path: &Path,
     ino: u64,
     size: u64,
-    count: u64,
-    exact: bool,
+    count: Count,
     red: bool,
 ) {
-    let human = FORMATTER.with(|f| f.format(count as f64));
-    let human =
-        if red { human.red().to_string() } else { human.yellow().to_string() };
-
-    println!(
-        "Found directory {} with inode number {}, inode size {} and {} files{}",
+    outln!(
+        "Found directory {} with inode number {}, inode size {} and {}",
         full_path.display(),
         ino,
         HumanBytes(size),
-        human,
-        if exact { "" } else { " (size-based upper bound)" }
+        describe_count(count, red)
     );
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn describe_count(count: Count, red: bool) -> String {
+    let human = FORMATTER.with(|f| f.format(count.value() as f64));
+    let human =
+        if red { human.red().to_string() } else { human.yellow().to_string() };
+    match count {
+        Count::Exact(_) => format!("{human} files"),
+        Count::AtLeast(_) => {
+            format!("at least {human} files (incomplete count)")
+        }
+        Count::Estimate(_) => format!("{human} files (size-based estimate)"),
+    }
 }
 
 #[cfg(test)]
@@ -367,7 +341,7 @@ mod tests {
 
     use super::{CalContext, classify_dir, engine, parallel_search};
     use crate::args::Args;
-    use crate::calibrate::Calibration;
+    use crate::calibrate::{Calibration, Calibrator};
 
     fn make_args(alert: u64, blacklist: u64, one_fs: bool) -> Arc<Args> {
         Arc::new(Args {
@@ -391,85 +365,34 @@ mod tests {
         Arc::new(AtomicBool::new(false))
     }
 
-    mod cal_context {
-        use std::sync::Mutex;
+    /// The scan-root filesystem uses the up-front calibration as is.
+    #[test]
+    fn root_device_is_not_recalibrated() {
+        let args = make_args(10_000, 100_000, false);
+        let sd = no_shutdown();
+        let root = Calibration { per_entry: 42, overhead: 9 };
+        let cx = CalContext {
+            root_dev: 7,
+            root,
+            calibrator: &Calibrator::new(&args, &sd),
+            scan_pb: indicatif::ProgressBar::hidden(),
+        };
+        assert_eq!(cx.resolve(7, Path::new("/nonexistent")), root);
+    }
 
-        use ahash::AHashMap;
-        use indicatif::ProgressBar;
-        use tempfile::TempDir;
+    /// Partial and estimated counts must never read like exact ones.
+    #[test]
+    fn inexact_counts_are_labelled() {
+        use super::{Count, describe_count};
 
-        use super::super::CalContext;
-        use super::{make_args, no_shutdown};
-        use crate::calibrate::Calibration;
-
-        /// The scan-root filesystem uses the up-front seed and is never
-        /// recalibrated: `resolve` for the root dev returns the seed and leaves
-        /// the foreign cache empty.
-        #[test]
-        fn root_device_uses_seed_without_calibrating() {
-            let args = make_args(10_000, 100_000, false);
-            let sd = no_shutdown();
-            let cx = CalContext {
-                root_dev: 7,
-                root: Calibration { per_entry: 42, overhead: 9 },
-                foreign: Mutex::new(AHashMap::new()),
-                shutdown: &sd,
-                args: &args,
-                scan_pb: ProgressBar::hidden(),
-            };
-            assert_eq!(
-                cx.resolve(7, std::path::Path::new("/nonexistent")),
-                Calibration { per_entry: 42, overhead: 9 }
-            );
-            assert!(cx.foreign.lock().unwrap().is_empty());
-        }
-
-        /// A foreign filesystem is calibrated on first encounter and cached, so
-        /// a second lookup returns the same value without recalibrating.
-        #[test]
-        fn foreign_device_is_calibrated_and_cached() {
-            let args = make_args(10_000, 100_000, false);
-            let sd = no_shutdown();
-            let cx = CalContext {
-                root_dev: 0,
-                root: Calibration { per_entry: 0, overhead: 0 },
-                foreign: Mutex::new(AHashMap::new()),
-                shutdown: &sd,
-                args: &args,
-                scan_pb: ProgressBar::hidden(),
-            };
-            let tmp = TempDir::new().unwrap();
-            let first = cx.resolve(99, tmp.path());
-            assert!(cx.foreign.lock().unwrap().contains_key(&99));
-            assert_eq!(first, cx.resolve(99, tmp.path()));
-        }
-
-        /// With a fixed `-i` ratio, a foreign filesystem uses that ratio directly
-        /// and no calibration files are created on it.
-        #[test]
-        fn fixed_ratio_skips_calibration_files() {
-            let mut a = (*make_args(10_000, 100_000, false)).clone();
-            a.size_inode_ratio = 21;
-            let sd = no_shutdown();
-            let cx = CalContext {
-                root_dev: 0,
-                root: Calibration { per_entry: 0, overhead: 0 },
-                foreign: Mutex::new(AHashMap::new()),
-                shutdown: &sd,
-                args: &a,
-                scan_pb: ProgressBar::hidden(),
-            };
-            let tmp = TempDir::new().unwrap();
-            assert_eq!(
-                cx.resolve(99, tmp.path()),
-                Calibration { per_entry: 21, overhead: 0 }
-            );
-            assert_eq!(
-                std::fs::read_dir(tmp.path()).unwrap().count(),
-                0,
-                "fixed ratio must not create calibration files"
-            );
-        }
+        assert!(describe_count(Count::Exact(5), true).ends_with(" files"));
+        assert!(
+            describe_count(Count::AtLeast(5), true).starts_with("at least ")
+        );
+        assert!(
+            describe_count(Count::Estimate(5), true)
+                .ends_with("(size-based estimate)")
+        );
     }
 
     mod offender_tier {
@@ -519,15 +442,12 @@ mod tests {
         fn ctx<'a>(
             root_dev: u64,
             root: Calibration,
-            args: &'a Args,
-            shutdown: &'a Arc<AtomicBool>,
+            calibrator: &'a Calibrator<'a>,
         ) -> CalContext<'a> {
             CalContext {
                 root_dev,
                 root,
-                foreign: std::sync::Mutex::new(ahash::AHashMap::new()),
-                shutdown,
-                args,
+                calibrator,
                 scan_pb: indicatif::ProgressBar::hidden(),
             }
         }
@@ -566,7 +486,7 @@ mod tests {
             };
             let d = classify_dir(
                 &info,
-                &ctx(0, cal(1, 1000), &args, &sd),
+                &ctx(0, cal(1, 1000), &Calibrator::new(&args, &sd)),
                 &args,
                 &AHashSet::new(),
                 &count,
@@ -591,7 +511,7 @@ mod tests {
             };
             let d = classify_dir(
                 &info,
-                &ctx(0, cal(1, u64::MAX), &args, &sd),
+                &ctx(0, cal(1, u64::MAX), &Calibrator::new(&args, &sd)),
                 &args,
                 &AHashSet::new(),
                 &count,
@@ -618,7 +538,7 @@ mod tests {
             assert!(matches!(
                 classify_dir(
                     &at_eq,
-                    &ctx(0, cal(1, 0), &args, &sd),
+                    &ctx(0, cal(1, 0), &Calibrator::new(&args, &sd)),
                     &args,
                     &skip,
                     &eq
@@ -636,7 +556,7 @@ mod tests {
             assert!(matches!(
                 classify_dir(
                     &at_gt,
-                    &ctx(0, cal(1, 0), &args, &sd),
+                    &ctx(0, cal(1, 0), &Calibrator::new(&args, &sd)),
                     &args,
                     &skip,
                     &above
@@ -663,7 +583,7 @@ mod tests {
             };
             let d = classify_dir(
                 &info,
-                &ctx(0, cal(1, 0), &args, &sd),
+                &ctx(0, cal(1, 0), &Calibrator::new(&args, &sd)),
                 &args,
                 &skip,
                 &count,
@@ -673,16 +593,19 @@ mod tests {
         }
 
         /// Under one-filesystem, a directory on a different device than the
-        /// root is skipped, not counted, and — crucially — not calibrated (the
-        /// foreign cache stays empty, so no files are written to it).
+        /// root is skipped, not counted, and — crucially — not calibrated (no
+        /// files are ever written to it).
         #[test]
         fn foreign_device_skipped_uncounted_under_one_fs() {
             let args = make_args(u64::MAX, u64::MAX, true);
             let sd = no_shutdown();
-            let cx = ctx(1, cal(1, 0), &args, &sd);
+            let calibrator = Calibrator::new(&args, &sd);
+            let cx = ctx(1, cal(1, 0), &calibrator);
             let count = AtomicU64::new(0);
+            let mnt = TempDir::new().unwrap();
+            let before = std::fs::metadata(mnt.path()).unwrap().modified();
             let info = engine::DirInfo {
-                path: Path::new("/mnt"),
+                path: mnt.path(),
                 dev: 99,
                 ino: 0,
                 size: 9999,
@@ -691,9 +614,10 @@ mod tests {
             let d = classify_dir(&info, &cx, &args, &AHashSet::new(), &count);
             assert!(matches!(d, engine::Decision::Skip));
             assert_eq!(count.load(Ordering::Relaxed), 0);
-            assert!(
-                cx.foreign.lock().unwrap().is_empty(),
-                "a skipped foreign filesystem must not be calibrated"
+            assert_eq!(
+                std::fs::metadata(mnt.path()).unwrap().modified().unwrap(),
+                before.unwrap(),
+                "a skipped foreign filesystem must not be written to"
             );
         }
 
@@ -713,7 +637,7 @@ mod tests {
             };
             let d = classify_dir(
                 &info,
-                &ctx(0, cal(0, 0), &args, &sd),
+                &ctx(0, cal(0, 0), &Calibrator::new(&args, &sd)),
                 &args,
                 &AHashSet::new(),
                 &count,
@@ -744,7 +668,7 @@ mod tests {
             };
             let d = classify_dir(
                 &info,
-                &ctx(0, cal(1, 0), &args, &sd),
+                &ctx(0, cal(1, 0), &Calibrator::new(&args, &sd)),
                 &args,
                 &AHashSet::new(),
                 &count,
@@ -771,6 +695,7 @@ mod tests {
                 tmp.path(),
                 &meta,
                 Calibration { per_entry: 0, overhead: 0 },
+                &Calibrator::new(&args, &no_shutdown()),
                 &no_shutdown(),
                 &args,
                 &AHashSet::new(),
@@ -799,6 +724,7 @@ mod tests {
                 tmp.path(),
                 &meta,
                 Calibration { per_entry: 1, overhead: 0 },
+                &Calibrator::new(&args, &no_shutdown()),
                 &no_shutdown(),
                 &args,
                 &skip_set,
@@ -820,6 +746,7 @@ mod tests {
                 tmp.path(),
                 &meta,
                 Calibration { per_entry: 1, overhead: 0 },
+                &Calibrator::new(&args, &no_shutdown()),
                 &no_shutdown(),
                 &args,
                 &AHashSet::new(),
@@ -849,6 +776,7 @@ mod tests {
                 tmp.path(),
                 &meta,
                 Calibration { per_entry: 1, overhead: 0 },
+                &Calibrator::new(&args, &no_shutdown()),
                 &no_shutdown(),
                 &args,
                 &AHashSet::new(),
@@ -877,6 +805,7 @@ mod tests {
                 tmp.path(),
                 &meta,
                 Calibration { per_entry: 1, overhead: 0 },
+                &Calibrator::new(&args, &no_shutdown()),
                 &no_shutdown(),
                 &args,
                 &AHashSet::new(),
@@ -906,6 +835,7 @@ mod tests {
                 tmp.path(),
                 &meta,
                 Calibration { per_entry: 1_000_000, overhead: 0 },
+                &Calibrator::new(&args, &no_shutdown()),
                 &no_shutdown(),
                 &args,
                 &AHashSet::new(),

@@ -3,11 +3,14 @@
 // SPDX-License-Identifier: MIT
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use ahash::AHashMap;
 use anyhow::{Context, Error};
 use fs_err as fs;
+use indicatif::ProgressBar;
+use tempfile::TempDir;
 
 use crate::args;
 
@@ -21,10 +24,6 @@ pub const DEFAULT_NAME_LEN: usize = 24;
 
 /// Minimum files created per calibration batch (a floor on `-c`).
 const MIN_BATCH: u64 = 1000;
-/// Assumed live fill of a real directory's htree leaves. Sequential calibration
-/// packs leaves nearly full; churned ones settle lower, so the raw slope
-/// under-measures real per-entry cost — dividing by this scales it up.
-const FILL_FACTOR: f64 = 0.75;
 /// Hard ceiling on files created during calibration (degenerate-fs guard).
 #[cfg(not(test))]
 const FILE_CAP: u64 = 50_000;
@@ -46,9 +45,132 @@ pub struct Calibration {
 }
 
 impl Calibration {
-    /// Flagging-disabled sentinel: degenerate filesystem, read-only or
-    /// unwritable calibration target, interrupted or failed calibration.
+    /// Flagging-disabled sentinel: degenerate filesystem, interrupted
+    /// calibration, or a failed one on a filesystem [`builtin_ratio`] lacks.
     pub const DISABLED: Self = Self { per_entry: 0, overhead: 0 };
+}
+
+const EXT_MAGIC: u64 = 0xEF53;
+const XFS_MAGIC: u64 = 0x5846_5342;
+const BTRFS_MAGIC: u64 = 0x9123_683E;
+const ZFS_MAGIC: u64 = 0x2FC1_2FC1;
+const TMPFS_MAGIC: u64 = 0x0102_1994;
+const APFS_MAGIC: u64 = 0x1A;
+
+/// Bytes per entry to assume where calibration can't run (read-only, no
+/// permission, out of inodes — the last being a likely side effect of the very
+/// directories we hunt). Without a ratio the walk would read a black hole in
+/// full. ext4, XFS, tmpfs and APFS were measured with names of
+/// [`DEFAULT_NAME_LEN`]; btrfs (twice the name length) and ZFS (`st_size` *is*
+/// the entry count) follow from their on-disk accounting.
+fn builtin_ratio(magic: u64) -> Option<u64> {
+    match magic {
+        EXT_MAGIC => Some(47),
+        XFS_MAGIC => Some(41),
+        BTRFS_MAGIC => Some(48),
+        APFS_MAGIC => Some(32),
+        TMPFS_MAGIC => Some(20),
+        ZFS_MAGIC => Some(1),
+        _ => None,
+    }
+}
+
+/// Filesystems whose directory size is a fixed formula over the entries, so
+/// every mount or subvolume has the same geometry. btrfs gives each subvolume
+/// its own device id; without this, crossing N of them costs N calibrations.
+fn has_fixed_geometry(magic: u64) -> bool {
+    matches!(magic, BTRFS_MAGIC | TMPFS_MAGIC)
+}
+
+#[derive(Default)]
+struct Cache {
+    by_dev: AHashMap<u64, Calibration>,
+    /// Successful calibrations of [`has_fixed_geometry`] filesystems, by magic.
+    by_type: AHashMap<u64, Calibration>,
+}
+
+/// Calibrates each filesystem at most once per run, whether reached as a scan
+/// root or by crossing a mount point.
+pub struct Calibrator<'a> {
+    args: &'a args::Args,
+    shutdown: &'a AtomicBool,
+    cache: Mutex<Cache>,
+}
+
+impl<'a> Calibrator<'a> {
+    pub fn new(args: &'a args::Args, shutdown: &'a AtomicBool) -> Self {
+        Self { args, shutdown, cache: Mutex::default() }
+    }
+
+    /// Calibration for device `dev`, measured in a temp dir under `dir` on
+    /// first encounter. `spinner` is paused meanwhile so calibration's messages
+    /// render cleanly. A fixed `-i` ratio short-circuits without touching the
+    /// filesystem. Precondition: gate behind the filesystem-boundary check so a
+    /// filesystem that would be skipped is never written to.
+    pub fn resolve(
+        &self,
+        dev: u64,
+        dir: &Path,
+        spinner: &ProgressBar,
+    ) -> Calibration {
+        if self.args.size_inode_ratio > 0 {
+            return Calibration {
+                per_entry: self.args.size_inode_ratio,
+                overhead: 0,
+            };
+        }
+        // Held while calibrating: others wanting this device must wait anyway.
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(&cal) = cache.by_dev.get(&dev) {
+            return cal;
+        }
+
+        let magic = fs_magic(dir);
+        let shared = magic.filter(|&m| has_fixed_geometry(m));
+        let known = shared.and_then(|m| cache.by_type.get(&m).copied());
+        let cal = known.unwrap_or_else(|| {
+            match spinner.suspend(|| self.measure(dir)) {
+                Ok(cal) => {
+                    if let Some(m) = shared {
+                        cache.by_type.insert(m, cal);
+                    }
+                    cal
+                }
+                Err(e) => spinner.suspend(|| fallback(dir, magic, &e)),
+            }
+        });
+        cache.by_dev.insert(dev, cal);
+        cal
+    }
+
+    fn measure(&self, dir: &Path) -> Result<Calibration, Error> {
+        if is_read_only(dir) {
+            anyhow::bail!("read-only filesystem");
+        }
+        let tmp = TempDir::new_in(dir)
+            .context("cannot create calibration directory")?;
+        get_inode_ratio(tmp.path(), dir, self.shutdown, self.args)
+    }
+}
+
+/// Built-in calibration for a filesystem that could not be measured, telling
+/// the user which of the two outcomes they got and why.
+fn fallback(dir: &Path, magic: Option<u64>, why: &Error) -> Calibration {
+    if let Some(per_entry) = magic.and_then(builtin_ratio) {
+        crate::outln!(
+            "Warning: cannot calibrate at {} ({why:#}); assuming {per_entry} \
+             bytes per entry for {}, use -i to override",
+            dir.display(),
+            fs_type_name(dir)
+        );
+        return Calibration { per_entry, overhead: 0 };
+    }
+    crate::outln!(
+        "Warning: cannot calibrate at {} ({why:#}); size-based flagging \
+         disabled there, large directories will be read in full",
+        dir.display()
+    );
+    Calibration::DISABLED
 }
 
 /// Least-squares-fits `size ≈ overhead + per_entry·n` over the large-N half of
@@ -102,23 +224,6 @@ fn fit_calibration(points: &[(u64, u64)]) -> Calibration {
     }
 }
 
-/// Scales the densely-packed calibration slope up to real directories (see
-/// [`FILL_FACTOR`]). Preserves the `per_entry == 0` flagging-disabled sentinel.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn fill_corrected(cal: Calibration) -> Calibration {
-    if cal.per_entry == 0 {
-        return cal;
-    }
-    Calibration {
-        per_entry: (cal.per_entry as f64 / FILL_FACTOR).round() as u64,
-        overhead: cal.overhead,
-    }
-}
-
 /// Whether `path` is on a read-only mount, where calibration — which must
 /// create files — cannot run. Probes the mount flags rather than attempting a
 /// write, so the skip reads as intent ("read-only") not a failed write. A
@@ -139,16 +244,15 @@ pub fn is_read_only(_path: &Path) -> bool {
 /// Human name for a statfs filesystem magic number; the raw hex for anything
 /// not in the table. Kept pure (separate from the `statfs` call) so the mapping
 /// is testable without a real mount.
-#[cfg(any(unix, test))]
 fn fs_type_from_magic(magic: u64) -> String {
     let name = match magic {
-        0xEF53 => "ext2/3/4",
-        0x5846_5342 => "xfs",
-        0x9123_683E => "btrfs",
-        0x2FC1_2FC1 => "zfs",
+        EXT_MAGIC => "ext2/3/4",
+        XFS_MAGIC => "xfs",
+        BTRFS_MAGIC => "btrfs",
+        ZFS_MAGIC => "zfs",
         0xF2F5_2010 => "f2fs",
         0xCA45_1A4E => "bcachefs",
-        0x0102_1994 => "tmpfs",
+        TMPFS_MAGIC => "tmpfs",
         0x8584_58F6 => "ramfs",
         0x6969 => "nfs",
         0xFF53_4D42 => "cifs",
@@ -164,7 +268,7 @@ fn fs_type_from_magic(magic: u64) -> String {
         0x4D44 => "vfat",
         0x5346_544E => "ntfs",
         0x2011_BAB0 => "exfat",
-        0x1A => "apfs",
+        APFS_MAGIC => "apfs",
         0x9FA0 => "proc",
         0x6265_6572 => "sysfs",
         0x6367_7270 => "cgroup2",
@@ -173,22 +277,24 @@ fn fs_type_from_magic(magic: u64) -> String {
     name.to_owned()
 }
 
-/// Filesystem type holding `path`, derived from its statfs magic (see
-/// [`fs_type_from_magic`]). `"unknown"` if the filesystem cannot be queried.
+/// statfs magic of the filesystem holding `path`; `None` if it can't be queried.
 // `f_type` is signed on Linux (cast_sign_loss) and u32 on macOS
 // (cast_lossless); the `as u64` cast is the common denominator.
 #[cfg(unix)]
 #[allow(clippy::cast_sign_loss, clippy::cast_lossless)]
-pub fn fs_type_name(path: &Path) -> String {
-    rustix::fs::statfs(path).map_or_else(
-        |_| "unknown".to_owned(),
-        |st| fs_type_from_magic(st.f_type as u64),
-    )
+fn fs_magic(path: &Path) -> Option<u64> {
+    rustix::fs::statfs(path).ok().map(|st| st.f_type as u64)
 }
 
 #[cfg(not(unix))]
-pub fn fs_type_name(_path: &Path) -> String {
-    "unknown".to_owned()
+fn fs_magic(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Filesystem type holding `path` (see [`fs_type_from_magic`]). `"unknown"` if
+/// the filesystem cannot be queried.
+pub fn fs_type_name(path: &Path) -> String {
+    fs_magic(path).map_or_else(|| "unknown".to_owned(), fs_type_from_magic)
 }
 
 /// Derives the target filesystem's directory `Calibration` so the walk can
@@ -205,13 +311,13 @@ pub fn fs_type_name(_path: &Path) -> String {
 ///
 /// # Errors
 /// Fails if a file cannot be created or the directory metadata cannot be read.
-pub fn get_inode_ratio(
+fn get_inode_ratio(
     test_path: &Path,
     mount: &Path,
-    shutdown: &Arc<AtomicBool>,
+    shutdown: &AtomicBool,
     args: &args::Args,
 ) -> Result<Calibration, Error> {
-    println!(
+    crate::outln!(
         "Starting test directory calibration for mount {}, filesystem {}",
         mount.display(),
         fs_type_name(mount)
@@ -278,16 +384,17 @@ pub fn get_inode_ratio(
         return Ok(Calibration::DISABLED);
     }
 
-    let cal = fill_corrected(fit_calibration(&points));
+    let cal = fit_calibration(&points);
     if cal.per_entry == 0 {
-        println!(
+        crate::outln!(
             "Warning: filesystem does not expose per-entry directory growth; \
              size-based flagging disabled for this path."
         );
     } else {
-        println!(
+        crate::outln!(
             "Calibration done. Bytes per entry: {}, fixed overhead: {} bytes",
-            cal.per_entry, cal.overhead
+            cal.per_entry,
+            cal.overhead
         );
     }
 
@@ -405,6 +512,28 @@ mod tests {
             );
         }
 
+        /// The fitted ratio must recover a real directory's entry count. A
+        /// fill-factor "correction" once made every estimate read 25% low.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[test]
+        fn ratio_recovers_real_entry_count() {
+            let tmp = TempDir::new().unwrap();
+            let stop = AtomicBool::new(false);
+            let cal = get_inode_ratio(
+                tmp.path(),
+                tmp.path(),
+                &stop,
+                &make_args(100),
+            )
+            .unwrap();
+            let size = std::fs::metadata(tmp.path()).unwrap().len();
+            let est = (size - cal.overhead) / cal.per_entry;
+            assert!(
+                est.abs_diff(FILE_CAP) < FILE_CAP / 10,
+                "estimated {est} of {FILE_CAP}"
+            );
+        }
+
         /// Calibration pads filenames to `calibration_name_length` so per-entry
         /// cost is measured against representative entries.
         #[test]
@@ -430,6 +559,94 @@ mod tests {
         }
     }
 
+    mod calibrator {
+        use indicatif::ProgressBar;
+
+        use super::super::Calibrator;
+        use super::*;
+
+        /// A filesystem is calibrated once: the second lookup must come from
+        /// the cache, since its directory no longer exists.
+        #[test]
+        fn device_is_calibrated_once() {
+            let (args, stop) = (make_args(100), AtomicBool::new(false));
+            let cx = Calibrator::new(&args, &stop);
+            let pb = ProgressBar::hidden();
+            let tmp = TempDir::new().unwrap();
+            let first = cx.resolve(99, tmp.path(), &pb);
+            assert_ne!(first, Calibration::DISABLED);
+            assert_eq!(
+                first,
+                cx.resolve(99, std::path::Path::new("/nonexistent"), &pb)
+            );
+        }
+
+        /// With a fixed `-i` ratio no calibration files are created.
+        #[test]
+        fn fixed_ratio_skips_calibration_files() {
+            let mut args = (*make_args(100)).clone();
+            args.size_inode_ratio = 21;
+            let stop = AtomicBool::new(false);
+            let tmp = TempDir::new().unwrap();
+            // Unwritable by construction: a regular file, not a directory.
+            let file = tmp.path().join("f");
+            std::fs::write(&file, b"x").unwrap();
+            assert_eq!(
+                Calibrator::new(&args, &stop).resolve(
+                    1,
+                    &file,
+                    &ProgressBar::hidden()
+                ),
+                Calibration { per_entry: 21, overhead: 0 }
+            );
+        }
+    }
+
+    mod fallback {
+        use super::super::{
+            APFS_MAGIC, BTRFS_MAGIC, Calibration, EXT_MAGIC, TMPFS_MAGIC,
+            XFS_MAGIC, ZFS_MAGIC, fallback, has_fixed_geometry,
+        };
+
+        fn ratio(magic: Option<u64>) -> Calibration {
+            let why = anyhow::anyhow!("read-only filesystem");
+            fallback(std::path::Path::new("/"), magic, &why)
+        }
+
+        /// A failed calibration must keep black-hole protection wherever the
+        /// geometry is known.
+        #[test]
+        fn known_filesystems_keep_flagging() {
+            for m in [
+                EXT_MAGIC,
+                XFS_MAGIC,
+                BTRFS_MAGIC,
+                ZFS_MAGIC,
+                TMPFS_MAGIC,
+                APFS_MAGIC,
+            ] {
+                assert_ne!(ratio(Some(m)), Calibration::DISABLED, "{m:#x}");
+            }
+        }
+
+        /// No guessing where directory size is unspecified (NFS, unqueryable).
+        #[test]
+        fn unknown_filesystems_disable_flagging() {
+            assert_eq!(ratio(Some(0x6969)), Calibration::DISABLED);
+            assert_eq!(ratio(None), Calibration::DISABLED);
+        }
+
+        /// ext4/XFS geometry depends on mkfs options, so it is never shared
+        /// between devices.
+        #[test]
+        fn only_formula_filesystems_share_calibration() {
+            assert!(has_fixed_geometry(BTRFS_MAGIC));
+            assert!(has_fixed_geometry(TMPFS_MAGIC));
+            assert!(!has_fixed_geometry(EXT_MAGIC));
+            assert!(!has_fixed_geometry(XFS_MAGIC));
+        }
+    }
+
     mod is_read_only {
         use tempfile::TempDir;
 
@@ -442,30 +659,6 @@ mod tests {
         fn writable_dir_is_not_read_only() {
             let tmp = TempDir::new().unwrap();
             assert!(!is_read_only(tmp.path()));
-        }
-    }
-
-    mod fill_corrected {
-        use super::super::{Calibration, fill_corrected};
-
-        /// The raw slope is scaled up by `1/FILL_FACTOR` (0.75 → ×1.33):
-        /// 33 → 44. Overhead is a fixed term and left untouched.
-        #[test]
-        fn scales_per_entry_up_leaving_overhead() {
-            assert_eq!(
-                fill_corrected(Calibration { per_entry: 33, overhead: 100 }),
-                Calibration { per_entry: 44, overhead: 100 }
-            );
-        }
-
-        /// The flagging-disabled sentinel must survive the correction unchanged
-        /// rather than being scaled into a spurious non-zero ratio.
-        #[test]
-        fn preserves_disabled_sentinel() {
-            assert_eq!(
-                fill_corrected(Calibration::DISABLED),
-                Calibration::DISABLED
-            );
         }
     }
 

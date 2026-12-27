@@ -11,6 +11,8 @@ use anyhow::{Error, anyhow, bail};
 use lexopt::prelude::*;
 use normpath::PathExt;
 
+use crate::outln;
+
 #[derive(Default, Debug, Clone)]
 pub struct Args {
     /// Follow symlinks
@@ -234,64 +236,64 @@ fn parse_skip_paths(x: impl AsRef<OsStr>) -> Result<PathBuf, Error> {
 
 /// Prints the program version to stdout.
 fn print_version() {
-    println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    outln!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
 }
 
 /// Prints the usage/help text to stdout. lexopt generates none, so this is
 /// hand-maintained to match the documented option set.
 fn print_help() {
-    println!("{}", env!("CARGO_PKG_DESCRIPTION"));
-    println!();
-    println!("Usage: {} [OPTIONS] <PATH>...", env!("CARGO_PKG_NAME"));
-    println!();
-    println!("Arguments:");
-    println!("  <PATH>...  Paths to check for large directories");
-    println!();
-    println!("Options:");
-    println!("  -f, --follow-symlinks              Follow symlinks");
-    println!(
+    outln!("{}", env!("CARGO_PKG_DESCRIPTION"));
+    outln!();
+    outln!("Usage: {} [OPTIONS] <PATH>...", env!("CARGO_PKG_NAME"));
+    outln!();
+    outln!("Arguments:");
+    outln!("  <PATH>...  Paths to check for large directories");
+    outln!();
+    outln!("Options:");
+    outln!("  -f, --follow-symlinks              Follow symlinks");
+    outln!(
         "  -a, --accurate                     Perform accurate directory entry counting"
     );
-    println!(
+    outln!(
         "  -o, --one-filesystem               Do not cross mount points (default)"
     );
-    println!(
+    outln!(
         "  -m, --cross-filesystem             Cross mount points (calibrate each filesystem)"
     );
-    println!(
+    outln!(
         "  -c, --calibration-count <N>        Calibration batch size (raised to a 1000-file minimum) [default: {}]",
         default_calibration_count()
     );
-    println!(
+    outln!(
         "  -n, --calibration-name-length <N>  Calibration filename length (1..=255) [default: {}]",
         crate::calibrate::DEFAULT_NAME_LEN
     );
-    println!(
+    outln!(
         "  -A, --alert-threshold <N>          Alert threshold count (print the estimate) [default: {}]",
         crate::walk::ALERT_COUNT
     );
-    println!(
+    outln!(
         "  -B, --blacklist-threshold <N>      Blacklist threshold count (print the estimate and stop deeper scan) [default: {}]",
         crate::walk::BLACKLIST_COUNT
     );
-    println!(
+    outln!(
         "  -x, --threads <N>                  Total thread budget; one is reserved for coordination, N-1 workers scan (2..=65535) [default: CPUs]"
     );
-    println!(
+    outln!(
         "  -p, --updates <SECONDS>            Seconds between status updates, set to 0 to disable [default: {}]",
         crate::walk::STATUS_SECONDS
     );
-    println!(
+    outln!(
         "  -i, --size-inode-ratio <N>         Skip calibration and use this bytes-per-entry ratio directly [default: 0]"
     );
-    println!(
+    outln!(
         "  -t, --calibration-path <PATH>      Custom calibration directory path (must be on the same filesystem as PATH)"
     );
-    println!(
+    outln!(
         "  -s, --skip-path <PATH>             Directories to exclude from scanning (repeatable)"
     );
-    println!("  -h, --help                         Print help");
-    println!("  -V, --version                      Print version");
+    outln!("  -h, --help                         Print help");
+    outln!("  -V, --version                      Print version");
 }
 
 /// Warns (the caller still honors the value) when `threads > available`:

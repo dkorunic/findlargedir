@@ -71,7 +71,7 @@ pub(crate) fn for_each_entry(
     let mut count = 0;
     for entry in d.0 {
         if shutdown.load(Ordering::Relaxed) {
-            break;
+            return (count, Err(io::ErrorKind::Interrupted.into()));
         }
         let entry = match entry {
             Ok(entry) => entry,
@@ -97,19 +97,16 @@ pub(crate) fn lstat_kind(
 }
 
 /// Exact live entry count of `path` (no descent). Mirrors the unix leaf; a
-/// mid-read error is propagated for the caller to fall back to the estimate.
+/// mid-read error or a shutdown is propagated for the caller to fall back to the estimate.
 pub(crate) fn count_entries(
     path: &Path,
-    _follow: bool,
-    _root: &RootCtx,
-    _shutdown: &AtomicBool,
+    follow: bool,
+    root: &RootCtx,
+    shutdown: &AtomicBool,
 ) -> io::Result<u64> {
-    let mut count = 0;
-    for entry in std::fs::read_dir(path)? {
-        entry?;
-        count += 1;
-    }
-    Ok(count)
+    let dir = open_dir(path, follow, root)?;
+    let (count, res) = for_each_entry(dir, path, shutdown, |_, _| {});
+    res.map(|()| count)
 }
 
 fn map_type(ft: std::fs::FileType) -> ChildKind {

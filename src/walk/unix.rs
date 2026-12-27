@@ -178,7 +178,7 @@ fn open_chain(
 /// Plain non-traversable entries (files, sockets, …) are filtered out here so
 /// their child paths are never allocated; `.`/`..` are skipped. `shutdown` is
 /// polled per entry — including the file entries that never reach `f`, which
-/// dominate a black hole — and stops the enumeration early. Returns the entry
+/// dominate a black hole — and stops the enumeration with `ErrorKind::Interrupted`. Returns the entry
 /// count (every name bar `.`/`..`, traversable or not) — the exact live
 /// count, harvested from the `getdents` pass the descent already pays for —
 /// alongside the enumeration result. On a mid-read error or an early stop the
@@ -199,7 +199,7 @@ pub(crate) fn for_each_entry(
     let mut count = 0;
     for entry in dir {
         if shutdown.load(Ordering::Relaxed) {
-            break;
+            return (count, Err(io::ErrorKind::Interrupted.into()));
         }
         let entry = match entry {
             Ok(entry) => entry,
@@ -239,8 +239,8 @@ pub(crate) fn lstat_kind(
 /// Exact live entry count of `path`, via the same open + getdents pass the
 /// walk uses (no descent). `follow` carries the walk's symlink semantics:
 /// with `O_NOFOLLOW` a directory swapped for a symlink mid-scan errors out
-/// instead of counting the wrong tree (TOCTOU). A mid-read error is
-/// propagated for the caller to fall back to the size estimate.
+/// instead of counting the wrong tree (TOCTOU). A mid-read error or a shutdown
+/// is propagated for the caller to fall back to the size estimate.
 pub(crate) fn count_entries(
     path: &Path,
     follow: bool,

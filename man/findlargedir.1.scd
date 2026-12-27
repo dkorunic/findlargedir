@@ -31,7 +31,8 @@ multi-million-entry directory can wedge a process in uninterruptible sleep —
   from the same enumeration the walk already performs.
 
 Each _PATH_ must be an existing directory. A _PATH_ nested inside an earlier
-_PATH_ is skipped rather than scanned twice. By default symbolic links are
+_PATH_ is skipped rather than scanned twice, unless it is on a separate mount
+that the earlier scan did not cross. By default symbolic links are
 not followed and mount points are not crossed. The thread budget defaults to
 the logical CPU count, with one thread reserved for coordination (see *-x*).
 
@@ -41,9 +42,11 @@ Directories that cannot be stat'ed or opened (permissions, races) are counted
 and summarised at the end of each scan.
 
 Calibration writes to the target filesystem, so *findlargedir* generally needs
-to run as a user who can create files there (often *root*). A read-only or
-unwritable filesystem is detected and has flagging disabled rather than
-aborting the run; *-i* skips calibration entirely.
+to run as a user who can create files there (often *root*). Where calibration is
+impossible (read-only, no permission, out of inodes) a built-in ratio is used
+for ext2/3/4, XFS, btrfs, ZFS, tmpfs and APFS; other filesystem types are
+scanned with flagging disabled, reading large directories in full. *-i* skips
+calibration entirely. Each filesystem is calibrated at most once per run.
 
 # OPTIONS
 
@@ -80,9 +83,9 @@ aborting the run; *-i* skips calibration entirely.
 
 *-B*, *--blacklist-threshold* _N_
 	Report a directory whose count reaches _N_ as a red offender and *skip its
-	subtree unread*. The skip decision uses the pre-read size estimate (an
-	upper bound, since a directory's inode size never shrinks). Default:
-	_100000_.
+	subtree unread*. The skip decision uses the pre-read size estimate,
+	which past deletions and long entry names inflate and short names deflate.
+	Default: _100000_.
 
 *-a*, *--accurate*
 	For blacklisted (skipped) directories only, perform an explicit entry count
@@ -179,11 +182,15 @@ findlargedir -p 0 /data
 
 # SIGNALS
 
-*SIGINT*, *SIGTERM*
+*SIGINT*, *SIGTERM*, *SIGHUP*
 	Set the shutdown flag: calibration and the walk stop at the next
 	opportunity (the next calibration file or directory entry) and the
-	program exits cleanly. A second registered signal (the same one
-	repeated, or the other) exits immediately with status 128+signo.
+	program removes its calibration files and exits with status 128+signo. A
+	further SIGINT or SIGTERM exits immediately. SIGHUP stays ignored if it
+	was ignored on entry, as under *nohup*(1).
+
+*SIGPIPE*
+	Ignored; a closed standard output stops the scan the same way instead.
 
 *SIGQUIT*
 	Not handled; the default action applies (terminate with a core dump).
@@ -195,7 +202,7 @@ findlargedir -p 0 /data
 	Success.
 
 *1*
-	A runtime error occurred — for example the alert threshold was not strictly
+	A runtime error occurred — for example standard output could not be written, the alert threshold was not strictly
 	less than the blacklist threshold, the *-t* directory is on a different
 	filesystem than the scan root, or the interrupt handler could not be
 	installed.
@@ -204,6 +211,10 @@ findlargedir -p 0 /data
 	Invalid command-line usage — an unrecognized option, a bad numeric value, a
 	calibration name length outside 1..=255, a thread count outside 2..=65535,
 	a _PATH_ that is not an existing directory, or no _PATH_ at all.
+
+*129*, *130*, *141*, *143*
+	The scan is incomplete: it was stopped by SIGHUP, SIGINT, a closed standard
+	output or SIGTERM respectively.
 
 # BUGS
 

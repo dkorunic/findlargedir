@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use crossbeam_utils::Backoff;
@@ -112,8 +113,8 @@ struct Shared<'a, C, R> {
 /// (including `root`) to decide — from a single `stat`, before reading — whether
 /// to enumerate its children. For each directory that *is* enumerated (i.e.
 /// `Decision::Descend`), `report` is then called once with the directory's
-/// entry count, harvested for free from that same enumeration (partial if the
-/// read fails mid-way). Skipped subtrees are never read, so `report` never
+/// entry count, harvested for free from that same enumeration, and whether that
+/// count is complete (false if the read failed or was interrupted mid-way). Skipped subtrees are never read, so `report` never
 /// fires for them. Non-directory entries are ignored; stat/open failures drop
 /// that directory and are counted in `stats`. Directories nested past
 /// `PATH_MAX` are still reached on unix: the leaf falls back to component-wise
@@ -129,7 +130,7 @@ pub fn walk_dirs<C, R>(
     report: R,
 ) where
     C: Fn(DirInfo) -> Decision + Sync,
-    R: Fn(&Path, u64, u64, u64) + Sync,
+    R: Fn(&Path, u64, u64, u64, bool) + Sync,
 {
     // The thread budget is total, not worker-only: one thread is reserved
     // for coordination (calibration, output, progress), so N threads spawn
@@ -182,7 +183,7 @@ pub fn walk_dirs<C, R>(
 fn run_worker<C, R>(local: &Worker<Task>, shared: &Shared<C, R>)
 where
     C: Fn(DirInfo) -> Decision + Sync,
-    R: Fn(&Path, u64, u64, u64) + Sync,
+    R: Fn(&Path, u64, u64, u64, bool) + Sync,
 {
     let backoff = Backoff::new();
     loop {
@@ -198,8 +199,20 @@ where
             if shared.pending.load(Ordering::SeqCst) == 0 {
                 return;
             }
-            backoff.snooze();
+            idle(&backoff);
         }
+    }
+}
+
+/// Waits for work to appear. `Backoff` alone never parks: past its spin phase
+/// `snooze` only yields, so every idle worker would burn a core for as long as
+/// one of them reads a huge directory.
+// ponytail: 1 ms polling; use crossbeam's Parker if wakeups ever show up.
+fn idle(backoff: &Backoff) {
+    if backoff.is_completed() {
+        thread::sleep(Duration::from_millis(1));
+    } else {
+        backoff.snooze();
     }
 }
 
@@ -222,7 +235,7 @@ fn find_task(
 fn process<C, R>(task: &Task, local: &Worker<Task>, shared: &Shared<C, R>)
 where
     C: Fn(DirInfo) -> Decision + Sync,
-    R: Fn(&Path, u64, u64, u64) + Sync,
+    R: Fn(&Path, u64, u64, u64, bool) + Sync,
 {
     // Decide from a single stat before opening — this is what lets a black-hole
     // subtree be skipped without ever reading it. A stat failure (permissions,
@@ -311,11 +324,12 @@ where
         },
     );
 
-    if read_result.is_err() {
+    // An interrupted enumeration is not a read failure, just a partial count.
+    if read_result.is_err() && !shared.shutdown.load(Ordering::Relaxed) {
         shared.stats.read_errors.fetch_add(1, Ordering::Relaxed);
     }
 
-    (shared.report)(&task.path, ino, size, entries);
+    (shared.report)(&task.path, ino, size, entries, read_result.is_ok());
 }
 
 #[cfg(test)]
@@ -339,7 +353,7 @@ mod tests {
                 sink.lock().unwrap().push(info.path.to_path_buf());
                 Decision::Descend
             },
-            |_, _, _, _| {},
+            |_, _, _, _, _| {},
         );
         sink.into_inner().unwrap()
     }
@@ -429,7 +443,9 @@ mod tests {
                     Decision::Descend
                 }
             },
-            |path, _, _, _| reports.lock().unwrap().push(path.to_path_buf()),
+            |path, _, _, _, _| {
+                reports.lock().unwrap().push(path.to_path_buf());
+            },
         );
         let got = sink.into_inner().unwrap();
         assert!(got.iter().any(|p| p.ends_with("big")));
@@ -457,7 +473,7 @@ mod tests {
                 sink.lock().unwrap().push(info.path.to_path_buf());
                 Decision::Descend
             },
-            |_, _, _, _| {},
+            |_, _, _, _, _| {},
         );
         // Workers see shutdown at the top of the loop and return at once.
         assert!(sink.into_inner().unwrap().is_empty());
@@ -488,7 +504,8 @@ mod tests {
                 }
                 Decision::Descend
             },
-            |path, _, _, n| {
+            |path, _, _, n, complete| {
+                assert!(!complete, "a cut-short count must say so");
                 reports.lock().unwrap().push((path.to_path_buf(), n));
             },
         );
@@ -499,6 +516,40 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, tmp.path());
         assert!(got[0].1 <= 1);
+    }
+
+    /// Idle workers must end up sleeping, not spinning, while another worker is
+    /// stuck in a huge directory. `sleep` never returns early, so the lower
+    /// bound is not timing-sensitive; pure spinning finishes in microseconds.
+    #[test]
+    fn idle_workers_sleep() {
+        let backoff = Backoff::new();
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            idle(&backoff);
+        }
+        assert!(start.elapsed() >= Duration::from_millis(30));
+    }
+
+    /// A count cut short by shutdown is an error, never a small "exact" count.
+    #[test]
+    fn interrupted_count_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("f"), b"x").unwrap();
+        let root = platform::RootCtx { fd: None, path: tmp.path() };
+        let count = |stop| {
+            platform::count_entries(
+                tmp.path(),
+                false,
+                &root,
+                &AtomicBool::new(stop),
+            )
+        };
+        assert_eq!(count(false).unwrap(), 1);
+        assert_eq!(
+            count(true).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
     }
 
     /// A directory that cannot be opened (permission denied) is dropped but
@@ -531,7 +582,7 @@ mod tests {
             &shutdown,
             &stats,
             |_| Decision::Descend,
-            |_, _, _, _| {},
+            |_, _, _, _, _| {},
         );
         // Restore so the TempDir cleanup can't trip on the mode.
         std::fs::set_permissions(
@@ -567,7 +618,7 @@ mod tests {
             &shutdown,
             &WalkStats::default(),
             |_| Decision::Descend,
-            |path, ino, _, n| {
+            |path, ino, _, n, _| {
                 reports.lock().unwrap().push((path.to_path_buf(), ino, n));
             },
         );
@@ -658,7 +709,7 @@ mod tests {
             &shutdown,
             &stats,
             |_| Decision::Descend,
-            |_, _, _, _| {},
+            |_, _, _, _, _| {},
         );
         assert_eq!(stats.loop_hits.load(Ordering::Relaxed), 1);
     }
