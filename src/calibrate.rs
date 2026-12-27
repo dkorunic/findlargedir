@@ -42,12 +42,49 @@ pub struct Calibration {
     pub per_entry: u64,
     /// Fixed directory overhead in bytes, subtracted before dividing.
     pub overhead: u64,
+    /// Name length `per_entry` holds for, 0 if unknown (`-i`).
+    pub name_len: u64,
 }
 
 impl Calibration {
     /// Flagging-disabled sentinel: degenerate or pseudo-filesystem, interrupted
     /// calibration, or a failed one on a filesystem [`builtin_ratio`] lacks.
-    pub const DISABLED: Self = Self { per_entry: 0, overhead: 0 };
+    pub const DISABLED: Self = Self { per_entry: 0, overhead: 0, name_len: 0 };
+}
+
+impl Calibration {
+    /// Refits `per_entry` to the names actually found in `dir`, the largest
+    /// error in a size-based estimate.
+    pub fn for_names(self, dir: &Path, mean_len: u64) -> Self {
+        self.rescaled(fs_magic(dir), mean_len)
+    }
+
+    fn rescaled(self, magic: Option<u64>, mean_len: u64) -> Self {
+        let sizes = magic.and_then(|m| {
+            entry_size(m, self.name_len).zip(entry_size(m, mean_len))
+        });
+        match sizes {
+            Some((base, actual)) if self.name_len > 0 && mean_len > 0 => {
+                Self {
+                    per_entry: (self.per_entry * actual + base / 2) / base,
+                    name_len: mean_len,
+                    ..self
+                }
+            }
+            _ => self,
+        }
+    }
+}
+
+/// On-disk size of one directory entry, where it depends on the name length.
+/// Only ratios of it are used, so block fill cancels out.
+fn entry_size(magic: u64, name_len: u64) -> Option<u64> {
+    match magic {
+        EXT_MAGIC | OVERLAY_MAGIC => Some((8 + name_len).next_multiple_of(4)),
+        XFS_MAGIC => Some((12 + name_len).next_multiple_of(8)),
+        BTRFS_MAGIC => Some(2 * name_len),
+        _ => None,
+    }
 }
 
 const EXT_MAGIC: u64 = 0xEF53;
@@ -168,6 +205,7 @@ impl<'a> Calibrator<'a> {
             return Calibration {
                 per_entry: self.args.size_inode_ratio,
                 overhead: 0,
+                name_len: 0,
             };
         }
         // Held while calibrating: others wanting this device must wait anyway.
@@ -195,7 +233,7 @@ impl<'a> Calibrator<'a> {
                     );
                 });
             }
-            let cal = Calibration { per_entry, overhead: 0 };
+            let cal = builtin(per_entry);
             cache.by_dev.insert(dev, cal);
             return cal;
         }
@@ -229,6 +267,10 @@ impl<'a> Calibrator<'a> {
     }
 }
 
+fn builtin(per_entry: u64) -> Calibration {
+    Calibration { per_entry, overhead: 0, name_len: DEFAULT_NAME_LEN as u64 }
+}
+
 /// Built-in calibration for a filesystem that could not be measured, telling
 /// the user which of the two outcomes they got and why.
 fn fallback(dir: &Path, magic: Option<u64>, why: &Error) -> Calibration {
@@ -239,7 +281,7 @@ fn fallback(dir: &Path, magic: Option<u64>, why: &Error) -> Calibration {
             dir.display(),
             fs_type_name(dir)
         );
-        return Calibration { per_entry, overhead: 0 };
+        return builtin(per_entry);
     }
     crate::outln!(
         "Warning: cannot calibrate at {} ({why:#}); size-based skipping \
@@ -297,6 +339,7 @@ fn fit_calibration(points: &[(u64, u64)]) -> Calibration {
     Calibration {
         per_entry: slope.round() as u64,
         overhead: intercept.round().max(0.0) as u64,
+        name_len: 0,
     }
 }
 
@@ -460,13 +503,14 @@ fn get_inode_ratio(
         return Ok(Calibration::DISABLED);
     }
 
-    let cal = fit_calibration(&points);
+    let mut cal = fit_calibration(&points);
     if cal.per_entry == 0 {
         crate::outln!(
             "Warning: filesystem does not expose per-entry directory growth; \
              size-based flagging disabled for this path."
         );
     } else {
+        cal.name_len = name_len as u64;
         crate::outln!(
             "Calibration done. Bytes per entry: {}, fixed overhead: {} bytes",
             cal.per_entry,
@@ -729,7 +773,7 @@ mod tests {
                     &file,
                     &ProgressBar::hidden()
                 ),
-                Calibration { per_entry: 21, overhead: 0 }
+                Calibration { per_entry: 21, overhead: 0, name_len: 0 }
             );
         }
     }
@@ -779,6 +823,45 @@ mod tests {
         }
     }
 
+    mod rescaled {
+        use super::super::{
+            APFS_MAGIC, BTRFS_MAGIC, EXT_MAGIC, XFS_MAGIC, builtin,
+        };
+        use super::*;
+
+        /// Expected values are bytes per entry measured on real filesystems
+        /// holding 60-150k random names of that length.
+        #[test]
+        fn matches_measured_geometry() {
+            for (magic, base, len, measured) in [
+                (EXT_MAGIC, 47, 12, 30u64),
+                (EXT_MAGIC, 47, 37, 70),
+                (EXT_MAGIC, 47, 128, 196),
+                (XFS_MAGIC, 41, 12, 24),
+                (XFS_MAGIC, 41, 37, 57),
+                (XFS_MAGIC, 41, 128, 146),
+                (BTRFS_MAGIC, 48, 37, 74),
+                (APFS_MAGIC, 32, 60, 32),
+            ] {
+                let got = builtin(base).rescaled(Some(magic), len).per_entry;
+                assert!(
+                    got.abs_diff(measured) * 20 <= measured,
+                    "{magic:#x} length {len}: {got} vs {measured}"
+                );
+            }
+        }
+
+        /// Without a reference length (`-i`), type or names nothing changes.
+        #[test]
+        fn unknown_inputs_leave_ratio_alone() {
+            let fixed =
+                Calibration { per_entry: 47, overhead: 0, name_len: 0 };
+            assert_eq!(fixed.rescaled(Some(EXT_MAGIC), 37), fixed);
+            assert_eq!(builtin(47).rescaled(None, 37), builtin(47));
+            assert_eq!(builtin(47).rescaled(Some(EXT_MAGIC), 0), builtin(47));
+        }
+    }
+
     mod is_read_only {
         use tempfile::TempDir;
 
@@ -823,7 +906,10 @@ mod tests {
                 .map(|k| (k * 1000, 4096 + 12 * (k * 1000)))
                 .collect();
             let cal = fit_calibration(&pts);
-            assert_eq!(cal, Calibration { per_entry: 12, overhead: 4096 });
+            assert_eq!(
+                cal,
+                Calibration { per_entry: 12, overhead: 4096, name_len: 0 }
+            );
         }
 
         /// A directory whose size never changes is degenerate → `per_entry` 0.
@@ -839,7 +925,7 @@ mod tests {
             let pts = [(0u64, 100u64), (10, 200)];
             assert_eq!(
                 fit_calibration(&pts),
-                Calibration { per_entry: 10, overhead: 100 }
+                Calibration { per_entry: 10, overhead: 100, name_len: 0 }
             );
         }
 
@@ -856,7 +942,7 @@ mod tests {
             let pts = [(10u64, 50u64), (20, 150), (30, 250)]; // y = 10x - 50
             assert_eq!(
                 fit_calibration(&pts),
-                Calibration { per_entry: 10, overhead: 0 }
+                Calibration { per_entry: 10, overhead: 0, name_len: 0 }
             );
         }
 
@@ -877,7 +963,7 @@ mod tests {
             ];
             assert_eq!(
                 fit_calibration(&pts),
-                Calibration { per_entry: 20, overhead: 5_000 }
+                Calibration { per_entry: 20, overhead: 5_000, name_len: 0 }
             );
         }
 

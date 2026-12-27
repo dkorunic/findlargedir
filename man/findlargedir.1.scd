@@ -45,7 +45,7 @@ A large directory reached by several paths (bind mounts, or symbolic links with
 Directories nested deeper than PATH_MAX are still traversed on Unix, by
 descending component-by-component from the scan root's file descriptor.
 Directories that cannot be stat'ed or opened (permissions, races) are counted
-and summarised at the end of each scan.
+and summarised at the end of each scan; dangling symbolic links are not.
 
 Calibration writes to the target filesystem, so it needs a user who can create
 files there (often *root*). Where it is impossible (read-only, no permission,
@@ -91,7 +91,8 @@ calibration entirely. Each filesystem is calibrated at most once per run.
 	*stop reading it* there; subdirectories listed later are not scanned. A
 	directory estimated at more than ten times _N_ is not opened at all. The
 	estimate comes from the directory's size, which past deletions and long
-	entry names inflate and short names deflate.
+	entry names inflate and short names deflate. For a directory that was read,
+	it is corrected for the length of the names seen.
 	Default: _100000_.
 
 *-a*, *--accurate*

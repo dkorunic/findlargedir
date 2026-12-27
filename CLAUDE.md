@@ -59,7 +59,7 @@ Creates empty files on the target filesystem in **geometrically growing** batche
 Uses a custom `crossbeam-deque` work-stealing engine (`src/walk/engine.rs`, adapted from the sibling `minifind` project) to walk the filesystem in parallel, visiting directories only; a dedicated thread prints periodic progress (`-p`). The size estimate is split into two roles:
 
 - **Skip decision (estimate, pre-read), in `classify_dir`:** a subtree whose estimated `(dir_size − overhead) / per_entry` exceeds `UNREAD_FACTOR` (10) × `blacklist_threshold` is **skipped** unread (`Decision::Skip`) and reported red from the estimate, because opening a true black hole is the cost we refuse to pay (`getdents` on a multi-million-entry dir can wedge in uninterruptible `D` state). The factor exists because the estimate is coarse: name length alone moves it by about ±50%, and a wrong skip hides the whole subtree.
-- **Reporting (counted), in `report_dir`:** every other directory is descended with `Decision::Descend { limit }`; the leaf `for_each_entry` stops one entry past `blacklist_threshold` (default 100 000). Below the limit the count is **exact**, harvested for free from the `getdents` pass that finds subdirectories; past it, or when interrupted, it is labelled "at least N (about M by size)". `offender_tier` flags yellow above `alert_threshold` (default 10 000) or red above `blacklist_threshold`. The limit also bounds the cost on filesystems without a usable ratio. An offender reached by several paths (bind mounts, `-f`) is reported once (`ScanContext::first_report`).
+- **Reporting (counted), in `report_dir`:** every other directory is descended with `Decision::Descend { limit }`; the leaf `for_each_entry` stops one entry past `blacklist_threshold` (default 100 000). Below the limit the count is **exact**, harvested for free from the `getdents` pass that finds subdirectories; past it, or when interrupted, it is labelled "at least N (about M by size)", where M is corrected for the mean length of the names read (`Calibration::for_names`). `offender_tier` flags yellow above `alert_threshold` (default 10 000) or red above `blacklist_threshold`. The limit also bounds the cost on filesystems without a usable ratio. An offender reached by several paths (bind mounts, `-f`) is reported once (`ScanContext::first_report`).
 
 `main.rs` bails at startup if `alert_threshold >= blacklist_threshold`.
 
@@ -69,7 +69,7 @@ Accurate mode (`-a`) lifts the read limit and gets skipped directories counted i
 
 | File | Responsibility |
 |---|---|
-| `src/main.rs` | CLI entry point; loops over paths, orchestrates calibration + walk |
+| `src/main.rs` | CLI entry point; validates and dedupes all roots up front (`scan_roots`), then loops over them, orchestrates calibration + walk |
 | `src/args.rs` | `lexopt` hand-rolled arg parsing (`Args::from_parser` loop) + path/thread validation + hand-maintained `--help`/`--version` |
 | `src/calibrate.rs` | Batch calibration + `fit_calibration` regression; `Calibrator` caches a `Calibration` per device for the whole run and falls back to `builtin_ratio` |
 | `src/walk.rs` | `parallel_search` policy: `classify_dir` (estimate skip decision) + `report_dir`/`offender_tier` (exact reporting) + `print_offender` |

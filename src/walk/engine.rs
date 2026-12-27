@@ -42,6 +42,29 @@ pub enum Decision {
     Skip,
 }
 
+/// What enumerating a directory found.
+pub struct Listing {
+    /// Entries seen, a lower bound unless [`Listing::is_complete`].
+    pub entries: u64,
+    /// Total length of their names; 0 where the platform doesn't track it.
+    pub name_bytes: u64,
+    /// Whether the end was reached (`Ok(false)`: stopped at the limit).
+    pub end: io::Result<bool>,
+}
+
+impl Listing {
+    pub fn is_complete(&self) -> bool {
+        matches!(self.end, Ok(true))
+    }
+
+    /// Mean name length, rounded; 0 if unknown.
+    pub fn mean_name_len(&self) -> u64 {
+        (self.name_bytes + self.entries / 2)
+            .checked_div(self.entries)
+            .unwrap_or(0)
+    }
+}
+
 /// A directory presented to the classifier, with its harvested `statat` data.
 pub struct DirInfo<'a> {
     pub path: &'a Path,
@@ -135,7 +158,7 @@ pub fn walk_dirs<C, R>(
     report: R,
 ) where
     C: Fn(&DirInfo) -> Decision + Sync,
-    R: Fn(&DirInfo, u64, bool) + Sync,
+    R: Fn(&DirInfo, &Listing) + Sync,
 {
     // The thread budget is total, not worker-only: one thread is reserved
     // for coordination (calibration, output, progress), so N threads spawn
@@ -188,7 +211,7 @@ pub fn walk_dirs<C, R>(
 fn run_worker<C, R>(local: &Worker<Task>, shared: &Shared<C, R>)
 where
     C: Fn(&DirInfo) -> Decision + Sync,
-    R: Fn(&DirInfo, u64, bool) + Sync,
+    R: Fn(&DirInfo, &Listing) + Sync,
 {
     let backoff = Backoff::new();
     loop {
@@ -237,20 +260,31 @@ fn find_task(
     })
 }
 
+/// Whether resolving a symlink failed because it has no target: missing, below
+/// a non-directory, or a link chain that loops onto itself.
+fn is_dangling(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+        || e.raw_os_error() == Some(libc::ELOOP)
+}
+
 fn process<C, R>(task: &Task, local: &Worker<Task>, shared: &Shared<C, R>)
 where
     C: Fn(&DirInfo) -> Decision + Sync,
-    R: Fn(&DirInfo, u64, bool) + Sync,
+    R: Fn(&DirInfo, &Listing) + Sync,
 {
     // Decide from a single stat before opening — this is what lets a black-hole
     // subtree be skipped without ever reading it. A stat failure (permissions,
     // races) drops the directory: with no size there is nothing to classify, so
     // its subtree is not descended either. Counted so under-scanning surfaces.
-    let Ok((dev, ino, size, is_dir)) =
-        platform::stat_dir(&task.path, task.follow, shared.root)
-    else {
-        shared.stats.stat_errors.fetch_add(1, Ordering::Relaxed);
-        return;
+    let stat = platform::stat_dir(&task.path, task.follow, shared.root);
+    let (dev, ino, size, is_dir) = match stat {
+        Ok(st) => st,
+        // Under --follow-symlinks a link leading nowhere hides no directory.
+        Err(e) if task.follow && is_dangling(&e) => return,
+        Err(_) => {
+            shared.stats.stat_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     };
     // A followed symlink may resolve to a non-directory; ignore it.
     if !is_dir {
@@ -296,7 +330,7 @@ where
     // potential offender entirely; the error is counted so the under-count
     // is visible. The leaf polls shutdown per entry, so a huge directory
     // doesn't delay exit past its next entry.
-    let (entries, read_result) = platform::for_each_entry(
+    let listing = platform::for_each_entry(
         dir,
         &task.path,
         limit,
@@ -326,11 +360,11 @@ where
     );
 
     // An interrupted enumeration is not a read failure, just a partial count.
-    if read_result.is_err() && !shared.shutdown.load(Ordering::Relaxed) {
+    if listing.end.is_err() && !shared.shutdown.load(Ordering::Relaxed) {
         shared.stats.read_errors.fetch_add(1, Ordering::Relaxed);
     }
 
-    (shared.report)(&dir_info, entries, matches!(read_result, Ok(true)));
+    (shared.report)(&dir_info, &listing);
 }
 
 #[cfg(test)]
@@ -356,7 +390,7 @@ mod tests {
                 sink.lock().unwrap().push(info.path.to_path_buf());
                 DESCEND
             },
-            |_, _, _| {},
+            |_, _| {},
         );
         sink.into_inner().unwrap()
     }
@@ -446,7 +480,7 @@ mod tests {
                     DESCEND
                 }
             },
-            |info, _, _| {
+            |info, _| {
                 reports.lock().unwrap().push(info.path.to_path_buf());
             },
         );
@@ -476,7 +510,7 @@ mod tests {
                 sink.lock().unwrap().push(info.path.to_path_buf());
                 DESCEND
             },
-            |_, _, _| {},
+            |_, _| {},
         );
         // Workers see shutdown at the top of the loop and return at once.
         assert!(sink.into_inner().unwrap().is_empty());
@@ -507,9 +541,12 @@ mod tests {
                 }
                 DESCEND
             },
-            |info, n, complete| {
-                assert!(!complete, "a cut-short count must say so");
-                reports.lock().unwrap().push((info.path.to_path_buf(), n));
+            |info, seen| {
+                assert!(!seen.is_complete(), "a cut-short count must say so");
+                reports
+                    .lock()
+                    .unwrap()
+                    .push((info.path.to_path_buf(), seen.entries));
             },
         );
         let got = reports.into_inner().unwrap();
@@ -538,7 +575,10 @@ mod tests {
                 &AtomicBool::new(false),
                 &WalkStats::default(),
                 |_| Decision::Descend { limit },
-                |_, n, complete| *got.lock().unwrap() = Some((n, complete)),
+                |_, seen| {
+                    *got.lock().unwrap() =
+                        Some((seen.entries, seen.is_complete()));
+                },
             );
             assert_eq!(got.into_inner().unwrap(), Some(expected));
         }
@@ -608,7 +648,7 @@ mod tests {
             &shutdown,
             &stats,
             |_| DESCEND,
-            |_, _, _| {},
+            |_, _| {},
         );
         // Restore so the TempDir cleanup can't trip on the mode.
         std::fs::set_permissions(
@@ -644,11 +684,11 @@ mod tests {
             &shutdown,
             &WalkStats::default(),
             |_| DESCEND,
-            |info, n, _| {
+            |info, seen| {
                 reports.lock().unwrap().push((
                     info.path.to_path_buf(),
                     info.ino,
-                    n,
+                    seen.entries,
                 ));
             },
         );
@@ -739,7 +779,7 @@ mod tests {
             &shutdown,
             &stats,
             |_| DESCEND,
-            |_, _, _| {},
+            |_, _| {},
         );
         assert_eq!(stats.loop_hits.load(Ordering::Relaxed), 1);
     }

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rustix::fs::{self, AtFlags, CWD, FileType as RFileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::ChildKind;
+use super::{ChildKind, Listing};
 
 /// An open directory file descriptor.
 pub(crate) struct DirHandle(OwnedFd);
@@ -191,29 +191,35 @@ pub(crate) fn for_each_entry(
     limit: u64,
     shutdown: &AtomicBool,
     mut f: impl FnMut(PathBuf, Option<ChildKind>),
-) -> (u64, io::Result<bool>) {
+) -> Listing {
+    let mut seen = Listing { entries: 0, name_bytes: 0, end: Ok(true) };
     // `Dir::new` adopts the fd directly; `read_from` would fcntl+openat a
     // fresh one (two extra syscalls per directory).
     let dir = match fs::Dir::new(d.0) {
         Ok(dir) => dir,
-        Err(e) => return (0, Err(e.into())),
+        Err(e) => return Listing { end: Err(e.into()), ..seen },
     };
-    let mut count = 0;
     for entry in dir {
         if shutdown.load(Ordering::Relaxed) {
-            return (count, Err(io::ErrorKind::Interrupted.into()));
+            seen.end = Err(io::ErrorKind::Interrupted.into());
+            break;
         }
         let entry = match entry {
             Ok(entry) => entry,
-            Err(e) => return (count, Err(e.into())),
+            Err(e) => {
+                seen.end = Err(e.into());
+                break;
+            }
         };
         let bytes = entry.file_name().to_bytes();
         if bytes == b"." || bytes == b".." {
             continue;
         }
-        count += 1;
-        if count > limit {
-            return (count, Ok(false));
+        seen.entries += 1;
+        seen.name_bytes += bytes.len() as u64;
+        if seen.entries > limit {
+            seen.end = Ok(false);
+            break;
         }
         let kind = map_type(entry.file_type());
         // Skip entries the walker never traverses before paying for the path
@@ -223,7 +229,7 @@ pub(crate) fn for_each_entry(
         }
         f(parent.join(OsStr::from_bytes(bytes)), kind);
     }
-    (count, Ok(true))
+    seen
 }
 
 /// Resolves a `DT_UNKNOWN` entry's own type via lstat, with the same
@@ -253,9 +259,8 @@ pub(crate) fn count_entries(
     shutdown: &AtomicBool,
 ) -> io::Result<u64> {
     let dir = open_dir(path, follow, root)?;
-    let (count, res) =
-        for_each_entry(dir, path, u64::MAX, shutdown, |_, _| {});
-    res.map(|_| count)
+    let seen = for_each_entry(dir, path, u64::MAX, shutdown, |_, _| {});
+    seen.end.map(|_| seen.entries)
 }
 
 fn map_type(ft: RFileType) -> Option<ChildKind> {

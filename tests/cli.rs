@@ -181,3 +181,33 @@ fn pseudo_filesystems_are_never_calibrated() {
         assert!(!text.contains("cannot calibrate"), "{text}");
     }
 }
+
+/// A `-t` directory unusable for any of the roots is refused before the first
+/// one is scanned, not hours later.
+#[test]
+fn calibration_path_is_checked_for_every_root_up_front() {
+    let tmp = TempDir::new().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_findlargedir"))
+        .args(["-p", "0", "-t"])
+        .arg(tmp.path())
+        .args([tmp.path(), Path::new("/dev")])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("Started analysis"), "{text}");
+}
+
+/// Following symlinks, one that leads nowhere is not an unexamined directory.
+#[test]
+fn dangling_symlinks_are_not_errors() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("file"), b"").unwrap();
+    for (name, target) in
+        [("gone", "/nonexistent/x"), ("self", "self"), ("under", "file/x")]
+    {
+        std::os::unix::fs::symlink(target, tmp.path().join(name)).unwrap();
+    }
+    let text = scan(&["-f", "-i", "47"], tmp.path());
+    assert!(!text.contains("could not be fully examined"), "{text}");
+}

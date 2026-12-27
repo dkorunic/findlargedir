@@ -87,8 +87,16 @@ impl<'a> ScanContext<'a> {
 
     /// Entry count suggested by the directory's size, `None` where flagging is
     /// disabled (interrupted or degenerate calibration).
-    fn estimate(&self, info: &engine::DirInfo) -> Option<u64> {
-        let cal = self.resolve(info.dev, info.path);
+    /// `mean_name_len` refines it once names were read, 0 otherwise.
+    fn estimate(
+        &self,
+        info: &engine::DirInfo,
+        mean_name_len: u64,
+    ) -> Option<u64> {
+        let mut cal = self.resolve(info.dev, info.path);
+        if mean_name_len > 0 {
+            cal = cal.for_names(info.path, mean_name_len);
+        }
         info.size.saturating_sub(cal.overhead).checked_div(cal.per_entry)
     }
 
@@ -157,8 +165,8 @@ pub fn parallel_search(
     let classify = |info: &engine::DirInfo| {
         classify_dir(info, &cx, args, skip_path, &dir_count)
     };
-    let report = |info: &engine::DirInfo, entries: u64, complete: bool| {
-        report_dir(info, &cx, entries, complete, args);
+    let report = |info: &engine::DirInfo, seen: &engine::Listing| {
+        report_dir(info, &cx, seen, args);
     };
 
     let stats = engine::WalkStats::default();
@@ -258,7 +266,8 @@ fn classify_dir(
 
     // After the boundary check, so we never calibrate a fs we'd skip.
     let unread_above = args.blacklist_threshold.saturating_mul(UNREAD_FACTOR);
-    if let Some(approx_files) = cx.estimate(info).filter(|&n| n > unread_above)
+    if let Some(approx_files) =
+        cx.estimate(info, 0).filter(|&n| n > unread_above)
     {
         let count = if args.accurate {
             match info.count_entries() {
@@ -330,10 +339,10 @@ enum Count {
 fn report_dir(
     info: &engine::DirInfo,
     cx: &ScanContext,
-    entries: u64,
-    complete: bool,
+    seen: &engine::Listing,
     args: &Args,
 ) {
+    let entries = seen.entries;
     let Some(tier) =
         offender_tier(entries, args.alert_threshold, args.blacklist_threshold)
     else {
@@ -342,10 +351,11 @@ fn report_dir(
     if !cx.first_report(info) {
         return;
     }
-    let count = if complete {
+    let count = if seen.is_complete() {
         Count::Exact(entries)
     } else {
-        let by_size = cx.estimate(info).filter(|&n| n > entries);
+        let by_size =
+            cx.estimate(info, seen.mean_name_len()).filter(|&n| n > entries);
         Count::AtLeast { seen: entries, by_size }
     };
     print_offender(info, count, tier == Tier::Blacklist);
@@ -430,7 +440,7 @@ mod tests {
         let args = make_args(10_000, 100_000, false);
         let sd = no_shutdown();
         let calibrator = Calibrator::new(&args, &sd);
-        let root = Calibration { per_entry: 42, overhead: 9 };
+        let root = Calibration { per_entry: 42, overhead: 9, name_len: 0 };
         let cx = ScanContext::new(
             7,
             root,
@@ -495,7 +505,7 @@ mod tests {
         use super::*;
 
         fn cal(per_entry: u64, overhead: u64) -> Calibration {
-            Calibration { per_entry, overhead }
+            Calibration { per_entry, overhead, name_len: 0 }
         }
 
         /// A single-filesystem `ScanContext`: `resolve` returns `root` for the
@@ -756,7 +766,7 @@ mod tests {
             let count = parallel_search(
                 tmp.path(),
                 &meta,
-                Calibration { per_entry: 0, overhead: 0 },
+                Calibration { per_entry: 0, overhead: 0, name_len: 0 },
                 &Calibrator::new(&args, &no_shutdown()),
                 &no_shutdown(),
                 &args,
@@ -785,7 +795,7 @@ mod tests {
             let count = parallel_search(
                 tmp.path(),
                 &meta,
-                Calibration { per_entry: 1, overhead: 0 },
+                Calibration { per_entry: 1, overhead: 0, name_len: 0 },
                 &Calibrator::new(&args, &no_shutdown()),
                 &no_shutdown(),
                 &args,
@@ -807,7 +817,7 @@ mod tests {
             let count = parallel_search(
                 tmp.path(),
                 &meta,
-                Calibration { per_entry: 1, overhead: 0 },
+                Calibration { per_entry: 1, overhead: 0, name_len: 0 },
                 &Calibrator::new(&args, &no_shutdown()),
                 &no_shutdown(),
                 &args,
@@ -837,7 +847,7 @@ mod tests {
             let count = parallel_search(
                 tmp.path(),
                 &meta,
-                Calibration { per_entry: 1, overhead: 0 },
+                Calibration { per_entry: 1, overhead: 0, name_len: 0 },
                 &Calibrator::new(&args, &no_shutdown()),
                 &no_shutdown(),
                 &args,
@@ -866,7 +876,7 @@ mod tests {
             let count = parallel_search(
                 tmp.path(),
                 &meta,
-                Calibration { per_entry: 1, overhead: 0 },
+                Calibration { per_entry: 1, overhead: 0, name_len: 0 },
                 &Calibrator::new(&args, &no_shutdown()),
                 &no_shutdown(),
                 &args,
@@ -896,7 +906,7 @@ mod tests {
             let count = parallel_search(
                 tmp.path(),
                 &meta,
-                Calibration { per_entry: 1_000_000, overhead: 0 },
+                Calibration { per_entry: 1_000_000, overhead: 0, name_len: 0 },
                 &Calibrator::new(&args, &no_shutdown()),
                 &no_shutdown(),
                 &args,

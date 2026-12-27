@@ -56,7 +56,7 @@ A large directory reached by several paths (bind mounts, or symbolic links with
 Directories nested deeper than PATH_MAX are still traversed on Unix, by
 descending component\-by\-component from the scan root'\&s file descriptor.\&
 Directories that cannot be stat'\&ed or opened (permissions, races) are counted
-and summarised at the end of each scan.\&
+and summarised at the end of each scan; dangling symbolic links are not.\&
 .PP
 Calibration writes to the target filesystem, so it needs a user who can create
 files there (often \fBroot\fR).\& Where it is impossible (read\-only, no permission,
@@ -115,7 +115,8 @@ Report a directory holding more than \fIN\fR entries as a red offender and
 \fBstop reading it\fR there; subdirectories listed later are not scanned.\& A
 directory estimated at more than ten times \fIN\fR is not opened at all.\& The
 estimate comes from the directory'\&s size, which past deletions and long
-entry names inflate and short names deflate.\&
+entry names inflate and short names deflate.\& For a directory that was read,
+it is corrected for the length of the names seen.\&
 Default: \fI100000\fR.\&
 .PP
 .RE

@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::ChildKind;
+use super::{ChildKind, Listing};
 
 pub(crate) struct DirHandle(std::fs::ReadDir);
 
@@ -68,19 +68,25 @@ pub(crate) fn for_each_entry(
     limit: u64,
     shutdown: &AtomicBool,
     mut f: impl FnMut(PathBuf, Option<ChildKind>),
-) -> (u64, io::Result<bool>) {
-    let mut count = 0;
+) -> Listing {
+    // `name_bytes` stays 0: no entry-size model exists for this platform.
+    let mut seen = Listing { entries: 0, name_bytes: 0, end: Ok(true) };
     for entry in d.0 {
         if shutdown.load(Ordering::Relaxed) {
-            return (count, Err(io::ErrorKind::Interrupted.into()));
+            seen.end = Err(io::ErrorKind::Interrupted.into());
+            break;
         }
         let entry = match entry {
             Ok(entry) => entry,
-            Err(e) => return (count, Err(e)),
+            Err(e) => {
+                seen.end = Err(e);
+                break;
+            }
         };
-        count += 1;
-        if count > limit {
-            return (count, Ok(false));
+        seen.entries += 1;
+        if seen.entries > limit {
+            seen.end = Ok(false);
+            break;
         }
         let kind = entry.file_type().ok().map(map_type);
         // Mirror the unix leaf: don't allocate child paths for entries the
@@ -90,7 +96,7 @@ pub(crate) fn for_each_entry(
         }
         f(parent.join(entry.file_name()), kind);
     }
-    (count, Ok(true))
+    seen
 }
 
 pub(crate) fn lstat_kind(
@@ -109,9 +115,8 @@ pub(crate) fn count_entries(
     shutdown: &AtomicBool,
 ) -> io::Result<u64> {
     let dir = open_dir(path, follow, root)?;
-    let (count, res) =
-        for_each_entry(dir, path, u64::MAX, shutdown, |_, _| {});
-    res.map(|_| count)
+    let seen = for_each_entry(dir, path, u64::MAX, shutdown, |_, _| {});
+    seen.end.map(|_| seen.entries)
 }
 
 fn map_type(ft: std::fs::FileType) -> ChildKind {

@@ -71,37 +71,15 @@ fn main() -> Result<ExitCode, Error> {
     // One per run, so roots sharing a filesystem calibrate it once.
     let calibrator = calibrate::Calibrator::new(&args, &shutdown_walk);
 
-    let mut visited_paths: Vec<PathBuf> = Vec::with_capacity(args.path.len());
-
-    'paths: for path in &args.path {
-        // Canonicalize so symlinked aliases of one directory scan once; on
-        // failure (permissions, broken links) the normalised path still
-        // dedupes. A root nested inside an already scanned one would be
-        // walked twice.
-        let canonical =
-            fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        let dev_of = |p: &Path| fs::metadata(p).ok().map(|m| compat::dev(&m));
-        if is_subsumed(&visited_paths, &canonical, args.one_filesystem, dev_of)
-        {
-            outln!(
-                "Path {} is inside an already scanned root, skipping",
-                path.display()
-            );
-            continue;
-        }
-        visited_paths.push(canonical);
-
+    'paths: for (path, path_metadata) in &scan_roots(&args)? {
         outln!(
             "Started analysis for path {}, filesystem {}",
             path.display(),
             calibrate::fs_type_name(path)
         );
 
-        let path_metadata = fs::metadata(path)
-            .context("Unable to retrieve top search directory metadata")?;
-
         let calibration =
-            resolve_calibration(path, &path_metadata, &calibrator, &args)?;
+            resolve_calibration(path, path_metadata, &calibrator, &args);
 
         // Don't start a walk if calibration was interrupted.
         if shutdown_walk.load(Ordering::Relaxed) {
@@ -115,7 +93,7 @@ fn main() -> Result<ExitCode, Error> {
         // crossed filesystem is calibrated mid-walk.
         let dir_count = walk::parallel_search(
             path,
-            &path_metadata,
+            path_metadata,
             calibration,
             &calibrator,
             &shutdown_walk,
@@ -137,6 +115,69 @@ fn main() -> Result<ExitCode, Error> {
     }
 
     Ok(ExitCode::from(interrupt::exit_status()))
+}
+
+/// The roots to scan with their metadata, minus those an earlier one covers.
+/// Settled before any scan starts, so bad input doesn't surface hours in.
+///
+/// # Errors
+/// Fails on bad user input: an unreadable root, or a `-t` dir that is unreadable
+/// or can't stand in for every root (see [`check_calibration_path`]).
+fn scan_roots(
+    args: &args::Args,
+) -> Result<Vec<(&Path, std::fs::Metadata)>, Error> {
+    let dev_of = |p: &Path| fs::metadata(p).ok().map(|m| compat::dev(&m));
+    let mut covered: Vec<PathBuf> = Vec::with_capacity(args.path.len());
+    let mut roots = Vec::with_capacity(args.path.len());
+
+    for path in &args.path {
+        // Canonicalize so symlinked aliases of one directory scan once; on
+        // failure (permissions, broken links) the normalised path still
+        // dedupes.
+        let canonical =
+            fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        if is_subsumed(&covered, &canonical, args.one_filesystem, dev_of) {
+            outln!(
+                "Path {} is covered by an earlier path, skipping",
+                path.display()
+            );
+            continue;
+        }
+        covered.push(canonical);
+
+        let metadata = fs::metadata(path)
+            .context("Unable to retrieve top search directory metadata")?;
+        // With `-i` the `-t` dir is never used, so there is nothing to check.
+        if args.size_inode_ratio == 0
+            && let Some(cal_path) = &args.calibration_path
+        {
+            check_calibration_path(cal_path, path, &metadata)?;
+        }
+        roots.push((path.as_path(), metadata));
+    }
+
+    Ok(roots)
+}
+
+/// Refuses a `-t` dir on another device than `root`: that would fit the wrong
+/// filesystem, and the misfitted ratio would drive skip-subtree decisions.
+fn check_calibration_path(
+    cal_path: &Path,
+    root: &Path,
+    root_metadata: &std::fs::Metadata,
+) -> Result<(), Error> {
+    let cal_metadata = fs::metadata(cal_path).context(
+        "Unable to retrieve user-specified calibration directory metadata",
+    )?;
+    if compat::dev(&cal_metadata) != compat::dev(root_metadata) {
+        anyhow::bail!(
+            "calibration directory {} is on a different filesystem than {}; \
+             use a directory on the same filesystem or omit -t",
+            cal_path.display(),
+            root.display()
+        );
+    }
+    Ok(())
 }
 
 /// Whether scanning an earlier root already covered `canon`, i.e. it is inside
@@ -169,41 +210,20 @@ fn is_subsumed(
 /// search root. Asking for calibration overrides the built-in. A directory that can't be calibrated
 /// degrades to a built-in ratio (see [`calibrate::Calibrator`]) rather than
 /// aborting the run.
-///
-/// # Errors
-/// Fails only on bad user input: unreadable `-t` metadata, or a `-t` dir on a
-/// different device than the scan root — that would fit the wrong filesystem
-/// and the misfitted ratio would drive skip-subtree decisions.
 fn resolve_calibration(
     path: &Path,
     path_metadata: &std::fs::Metadata,
     calibrator: &calibrate::Calibrator,
     args: &args::Args,
-) -> Result<calibrate::Calibration, Error> {
+) -> calibrate::Calibration {
     let cal_dir = args.calibration_path.as_deref().unwrap_or(path);
 
-    // A `-t` dir on a different device calibrates the wrong fs; with `-i` it is
-    // never used, so there is nothing to check.
-    if args.size_inode_ratio == 0
-        && let Some(user_path) = args.calibration_path.as_deref()
-        && compat::dev(&fs::metadata(user_path).context(
-            "Unable to retrieve user-specified calibration directory metadata",
-        )?) != compat::dev(path_metadata)
-    {
-        anyhow::bail!(
-            "calibration directory {} is on a different filesystem than {}; \
-             use a directory on the same filesystem or omit -t",
-            user_path.display(),
-            path.display()
-        );
-    }
-
     calibrator.retry_failed();
-    Ok(calibrator.resolve(
+    calibrator.resolve(
         compat::dev(path_metadata),
         cal_dir,
         &ProgressBar::hidden(),
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -212,7 +232,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{is_subsumed, resolve_calibration};
+    use super::{is_subsumed, resolve_calibration, scan_roots};
     use crate::args;
     use crate::calibrate::{Calibration, Calibrator};
 
@@ -291,26 +311,23 @@ mod tests {
             root: &std::path::Path,
             meta: &std::fs::Metadata,
             a: &args::Args,
-        ) -> Result<Calibration, anyhow::Error> {
+        ) -> Calibration {
             let stop = AtomicBool::new(false);
             resolve_calibration(root, meta, &Calibrator::new(a, &stop), a)
         }
 
         /// A calibration target that can't hold a temp dir (here: `-t` naming
-        /// a regular file) degrades to the fallback instead of aborting.
+        /// a regular file) degrades to the fallback instead of a bogus fit.
         #[test]
         fn uncreatable_temp_dir_is_not_fatal() {
             let tmp = TempDir::new().unwrap();
             let file = tmp.path().join("not-a-dir");
             std::fs::write(&file, b"x").unwrap();
-            let root = tmp.path().join("root");
-            std::fs::create_dir(&root).unwrap();
-            // The file's own device: overlayfs reports files on another one.
-            let meta = std::fs::metadata(&file).unwrap();
+            let meta = std::fs::metadata(tmp.path()).unwrap();
 
             let mut a = base_args();
             a.calibration_path = Some(file);
-            assert!(resolve(&root, &meta, &a).is_ok());
+            assert_eq!(resolve(tmp.path(), &meta, &a).overhead, 0);
         }
 
         /// A `-t` directory that can't be read at all is bad user input and
@@ -318,13 +335,11 @@ mod tests {
         #[test]
         fn unreadable_t_dir_is_fatal() {
             let tmp = TempDir::new().unwrap();
-            let root = tmp.path().join("root");
-            std::fs::create_dir(&root).unwrap();
-            let meta = std::fs::metadata(&root).unwrap();
-
             let mut a = base_args();
+            a.path = vec![tmp.path().to_path_buf()];
+            assert_eq!(scan_roots(&a).unwrap().len(), 1);
             a.calibration_path = Some(tmp.path().join("missing"));
-            assert!(resolve(&root, &meta, &a).is_err());
+            assert!(scan_roots(&a).is_err());
         }
 
         /// The `-i` fixed ratio short-circuits before any filesystem touch.
@@ -334,8 +349,11 @@ mod tests {
             let meta = std::fs::metadata(tmp.path()).unwrap();
             let mut a = base_args();
             a.size_inode_ratio = 33;
-            let cal = resolve(tmp.path(), &meta, &a).unwrap();
-            assert_eq!(cal, Calibration { per_entry: 33, overhead: 0 });
+            let cal = resolve(tmp.path(), &meta, &a);
+            assert_eq!(
+                cal,
+                Calibration { per_entry: 33, overhead: 0, name_len: 0 }
+            );
             assert_eq!(
                 std::fs::read_dir(tmp.path()).unwrap().count(),
                 0,
