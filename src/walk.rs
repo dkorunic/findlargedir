@@ -410,6 +410,7 @@ mod tests {
             updates: 0,
             follow_symlinks: false,
             accurate: false,
+            calibrate: true,
             calibration_count: 100,
             calibration_name_length: crate::calibrate::DEFAULT_NAME_LEN,
             size_inode_ratio: 0,

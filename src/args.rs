@@ -13,6 +13,8 @@ use normpath::PathExt;
 
 use crate::outln;
 
+// Independent command-line switches, not states of one machine.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Default, Debug, Clone)]
 pub struct Args {
     /// Follow symlinks
@@ -23,6 +25,10 @@ pub struct Args {
 
     /// Do not cross mount points
     pub one_filesystem: bool,
+
+    /// Measure bytes per entry even where a built-in ratio exists; implied by
+    /// the options that tune calibration
+    pub calibrate: bool,
 
     /// Calibration batch size (raised to a 1000-file minimum)
     pub calibration_count: u64,
@@ -108,11 +114,14 @@ impl Args {
                 Short('m') | Long("cross-filesystem") => {
                     args.one_filesystem = false;
                 }
+                Long("calibrate") => args.calibrate = true,
                 Short('c') | Long("calibration-count") => {
+                    args.calibrate = true;
                     args.calibration_count =
                         parse_calibration_count(&parser.value()?.string()?)?;
                 }
                 Short('n') | Long("calibration-name-length") => {
+                    args.calibrate = true;
                     args.calibration_name_length =
                         parse_name_length(&parser.value()?.string()?)?;
                 }
@@ -132,6 +141,7 @@ impl Args {
                     args.size_inode_ratio = parser.value()?.parse()?;
                 }
                 Short('t') | Long("calibration-path") => {
+                    args.calibrate = true;
                     args.calibration_path =
                         Some(PathBuf::from(parser.value()?));
                 }
@@ -257,8 +267,9 @@ fn print_help() {
     outln!(
         "  -o, --one-filesystem               Do not cross mount points (default)"
     );
+    outln!("  -m, --cross-filesystem             Cross mount points");
     outln!(
-        "  -m, --cross-filesystem             Cross mount points (calibrate each filesystem)"
+        "      --calibrate                    Measure bytes per entry by creating files, even where a built-in ratio exists (implied by -c, -n, -t)"
     );
     outln!(
         "  -c, --calibration-count <N>        Calibration batch size (raised to a 1000-file minimum) [default: {}]",
@@ -284,7 +295,7 @@ fn print_help() {
         crate::walk::STATUS_SECONDS
     );
     outln!(
-        "  -i, --size-inode-ratio <N>         Skip calibration and use this bytes-per-entry ratio directly [default: 0]"
+        "  -i, --size-inode-ratio <N>         Use this bytes-per-entry ratio instead of a built-in or calibrated one [default: 0]"
     );
     outln!(
         "  -t, --calibration-path <PATH>      Custom calibration directory path (must be on the same filesystem as PATH)"
@@ -312,12 +323,13 @@ pub fn oversubscription_warning(
     })
 }
 
-/// Warns when `-t` is combined with `-i`: the fixed ratio skips calibration
-/// entirely, so the calibration directory is silently unused otherwise.
+/// Warns when `-i` is combined with a request to calibrate: the fixed ratio
+/// wins, so the calibration options are silently unused otherwise.
 #[must_use]
-pub fn ignored_calibration_path_warning(args: &Args) -> Option<String> {
-    (args.size_inode_ratio > 0 && args.calibration_path.is_some()).then(|| {
-        "-t/--calibration-path is ignored when -i/--size-inode-ratio is used"
+pub fn ignored_calibration_warning(args: &Args) -> Option<String> {
+    (args.size_inode_ratio > 0 && args.calibrate).then(|| {
+        "calibration options (--calibrate, -c, -n, -t) are ignored when \
+         -i/--size-inode-ratio is used"
             .to_owned()
     })
 }
@@ -327,7 +339,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Args, default_threads, ignored_calibration_path_warning,
+        Args, default_threads, ignored_calibration_warning,
         oversubscription_warning, parse_calibration_count, parse_name_length,
         parse_paths, parse_skip_paths, parse_threads,
     };
@@ -532,6 +544,7 @@ mod tests {
             assert!(!a.follow_symlinks);
             assert!(!a.accurate);
             assert!(a.one_filesystem);
+            assert!(!a.calibrate);
             assert_eq!(a.size_inode_ratio, 0);
             assert_eq!(
                 a.calibration_name_length,
@@ -546,6 +559,25 @@ mod tests {
             assert_eq!(a.updates, crate::walk::STATUS_SECONDS);
             assert!(a.calibration_path.is_none());
             assert!(a.skip_path.is_empty());
+        }
+
+        /// Options that only tune calibration would be silently ignored on
+        /// filesystems with a built-in ratio, so each one requests it.
+        #[test]
+        fn calibration_options_request_calibration() {
+            let d = dir();
+            let p = d.path().to_str().unwrap();
+            for args in [
+                &["--calibrate", p][..],
+                &["-c", "5", p],
+                &["-n", "12", p],
+                &["-t", p, p],
+            ] {
+                assert!(Args::try_parse_from(args).unwrap().calibrate);
+            }
+            for args in [&["-i", "47", p][..], &["-a", p]] {
+                assert!(!Args::try_parse_from(args).unwrap().calibrate);
+            }
         }
 
         /// Short presence flags set their booleans to true.
@@ -726,35 +758,23 @@ mod tests {
         }
     }
 
-    mod ignored_calibration_path_warning {
+    mod ignored_calibration_warning {
         use super::*;
 
-        /// `-i` with `-t`: the fixed ratio skips calibration, so the
-        /// calibration directory would be silently unused — warn.
+        /// `-i` skips calibration, so any request for it is silently unused —
+        /// warn. Either one alone (or neither) is coherent.
         #[test]
-        fn warns_when_ratio_and_path_combined() {
-            let args = Args {
-                size_inode_ratio: 5,
-                calibration_path: Some("/tmp".into()),
-                ..Args::default()
-            };
-            assert!(ignored_calibration_path_warning(&args).is_some());
-        }
-
-        /// Either flag alone (or neither) is a coherent configuration — no
-        /// warning.
-        #[test]
-        fn silent_when_flags_not_combined() {
-            let ratio_only = Args { size_inode_ratio: 5, ..Args::default() };
-            let path_only = Args {
-                calibration_path: Some("/tmp".into()),
-                ..Args::default()
-            };
-            assert!(ignored_calibration_path_warning(&ratio_only).is_none());
-            assert!(ignored_calibration_path_warning(&path_only).is_none());
-            assert!(
-                ignored_calibration_path_warning(&Args::default()).is_none()
-            );
+        fn warns_only_when_ratio_and_calibration_are_combined() {
+            for (size_inode_ratio, calibrate, warns) in
+                [(5, true, true), (5, false, false), (0, true, false)]
+            {
+                let args =
+                    Args { size_inode_ratio, calibrate, ..Args::default() };
+                assert_eq!(
+                    ignored_calibration_warning(&args).is_some(),
+                    warns
+                );
+            }
         }
     }
 }

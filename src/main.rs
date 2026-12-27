@@ -42,7 +42,7 @@ fn main() -> Result<ExitCode, Error> {
         );
     }
 
-    if let Some(w) = args::ignored_calibration_path_warning(&args) {
+    if let Some(w) = args::ignored_calibration_warning(&args) {
         eprintln!("findlargedir: {w}");
     }
 
@@ -164,8 +164,9 @@ fn is_subsumed(
 }
 
 /// Resolves the calibration for `path`'s filesystem, in priority order: a fixed
-/// `-i` ratio (no files written), else calibration in the `-t` dir if given,
-/// else a temp dir at the search root. A directory that can't be calibrated
+/// `-i` ratio, else the built-in one for a well-known filesystem (neither writes
+/// any files), else calibration in the `-t` dir if given or a temp dir at the
+/// search root. Asking for calibration overrides the built-in. A directory that can't be calibrated
 /// degrades to a built-in ratio (see [`calibrate::Calibrator`]) rather than
 /// aborting the run.
 ///
@@ -266,6 +267,7 @@ mod tests {
 
     fn base_args() -> args::Args {
         args::Args {
+            calibrate: true,
             calibration_count: 100,
             calibration_name_length: crate::calibrate::DEFAULT_NAME_LEN,
             threads: 2,

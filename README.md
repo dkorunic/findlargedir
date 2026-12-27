@@ -14,17 +14,18 @@
 
 Such directories mostly **cannot shrink back** even after their contents are cleaned up, because most Linux and Unix filesystems do not support directory inode shrinking (ext3/ext4 being a prime example). This situation commonly arises with forgotten web session directories (e.g. PHP session folders with GC intervals set to several days), CMS cache and compiled template directories, or POSIX filesystem emulations over object storage.
 
-The program identifies these directories using **calibration** — it creates files (in order, up to a fixed budget) in a temporary directory on the target filesystem and fits a line to how the directory's inode size grows, recovering that filesystem's marginal bytes-per-entry cost and fixed overhead. Calibration is deterministic: repeated runs on the same filesystem produce the same ratio.
+The program identifies these directories from the size of their inode, using the filesystem's **bytes-per-entry ratio**. For ext2/3/4, XFS, btrfs, tmpfs and APFS that ratio is **built in**, so a scan writes nothing. On any other filesystem, or with `--calibrate`, it is measured by **calibration**: files are created (in order, up to a fixed budget) in a temporary directory on the target filesystem, and a line is fitted to how the directory's inode size grows.
 
-It then uses that ratio to **estimate** each directory's entry count from a single `O(1)` `stat`, so it can decide whether to descend a directory or **skip** an entire subtree — without ever performing the expensive full directory read that would freeze the process on a black hole. Only a directory estimated at more than **10 times** the blacklist threshold is skipped this way. Every other directory is read, but **no further than the threshold**: below it you get the **exact** entry count, harvested for free from the traversal, and past it "at least" the threshold plus the size-based figure. The estimate alone is never trusted with a borderline directory (it is only approximate: past deletions and names longer than the calibrated ones inflate it, shorter names deflate it). While many tools exist to scan filesystems (`find`, `du`, `ncdu`, etc.), none of them use heuristics to skip expensive lookups because they are designed for **full accuracy**. This tool is instead designed to use heuristics and alert on problems **without getting stuck** on the very directories it is trying to find.
+It then uses that ratio to **estimate** each directory's entry count from a single `O(1)` `stat`, so it can decide whether to descend a directory or **skip** an entire subtree — without ever performing the expensive full directory read that would freeze the process on a black hole. Only a directory estimated at more than **10 times** the blacklist threshold is skipped this way. Every other directory is read, but **no further than the threshold**: below it you get the **exact** entry count, harvested for free from the traversal, and past it "at least" the threshold plus the size-based figure. The estimate alone is never trusted with a borderline directory (it is only approximate: past deletions and names longer than about 24 characters inflate it, shorter names deflate it). While many tools exist to scan filesystems (`find`, `du`, `ncdu`, etc.), none of them use heuristics to skip expensive lookups because they are designed for **full accuracy**. This tool is instead designed to use heuristics and alert on problems **without getting stuck** on the very directories it is trying to find.
 
-By default, the program **does not follow symlinks** (use `-f` to enable). Calibration needs **read/write permissions** to create temporary files and measure the resulting inode size; a filesystem that **cannot be calibrated** (read-only, no permission, out of inodes) falls back to a built-in bytes-per-entry ratio for ext2/3/4, XFS, btrfs, ZFS, tmpfs and APFS; on any other type nothing is skipped by size, and only the read limit applies. When crossing mount points (`-m`/`--cross-filesystem`), **each filesystem is calibrated separately**, since per-entry geometry differs across filesystem types. A filesystem is calibrated at most once per run, however many `<PATH>`s share it.
+By default, the program **does not follow symlinks** (use `-f` to enable). Calibration, where it runs, needs **read/write permissions**; if it fails (read-only, no permission, out of inodes) the built-in ratio is used, for ZFS too, and on types without one nothing is skipped by size and only the read limit applies. When crossing mount points (`-m`/`--cross-filesystem`), **each filesystem gets its own ratio**, since per-entry geometry differs across filesystem types. A filesystem is calibrated at most once per run, however many `<PATH>`s share it.
 
 ![Demo](demo.gif)
 
 ## Caveats
 
-- Calibration needs read/write privileges on each filesystem being tested: a temporary directory of small files is created and cleaned up afterwards. Where that is impossible a built-in ratio for the filesystem type is used, and with `-i` a fixed ratio is used and nothing is written.
+- Calibration, on filesystems without a built-in ratio or with `--calibrate`, creates a temporary directory of up to 50,000 empty files and removes it afterwards. `-i` avoids it everywhere.
+- The built-in ratio reads about 30% low on ext4 formatted without `dir_index`; use `--calibrate` there.
 - Accurate mode (`-a`) reads directories past the blacklist threshold in full to get an exact count, which can stall the process on a true black hole. Directories below the threshold are counted exactly without it.
 - Without `-a`, subdirectories listed after the point where reading stopped are not scanned.
 
@@ -42,14 +43,15 @@ Options:
   -f, --follow-symlinks              Follow symlinks
   -a, --accurate                     Perform accurate directory entry counting
   -o, --one-filesystem               Do not cross mount points (default)
-  -m, --cross-filesystem             Cross mount points (calibrate each filesystem)
+  -m, --cross-filesystem             Cross mount points
+      --calibrate                    Measure bytes per entry by creating files, even where a built-in ratio exists (implied by -c, -n, -t)
   -c, --calibration-count <N>        Calibration batch size (raised to a 1000-file minimum) [default: 100]
   -n, --calibration-name-length <N>  Calibration filename length (1..=255) [default: 24]
   -A, --alert-threshold <N>          Alert threshold count (print the directory) [default: 10000]
   -B, --blacklist-threshold <N>      Blacklist threshold count (stop reading the directory past it) [default: 100000]
   -x, --threads <N>                  Total thread budget; one is reserved for coordination, N-1 workers scan (2..=65535) [default: CPUs]
   -p, --updates <SECONDS>            Seconds between status updates, set to 0 to disable [default: 20]
-  -i, --size-inode-ratio <N>         Skip calibration and use this bytes-per-entry ratio directly [default: 0]
+  -i, --size-inode-ratio <N>         Use this bytes-per-entry ratio instead of a built-in or calibrated one [default: 0]
   -t, --calibration-path <PATH>      Custom calibration directory path (must be on the same filesystem as PATH)
   -s, --skip-path <PATH>             Directories to exclude from scanning (repeatable)
   -h, --help                         Print help
@@ -58,15 +60,15 @@ Options:
 
 **Accurate mode** (`-a`) only affects directories *over the blacklist threshold*: instead of stopping there, or skipping them on the size estimate, it reads them in full (`readdir`) to get an exact count. Be aware this is exactly the operation that can stall the process for extended periods on a true black hole. Smaller directories are already reported with exact counts, so `-a` is rarely needed.
 
-**One-filesystem mode** (`-o`) prevents the scan from descending into mounted filesystems, similar to `find -xdev`. It is enabled by default, so `-o` is only ever explicit. Passing `-m`/`--cross-filesystem` instead scans across mount points; each distinct filesystem encountered is then calibrated separately, and its calibration is cached for the rest of the run. btrfs subvolumes and tmpfs mounts share one calibration per type.
+**One-filesystem mode** (`-o`) prevents the scan from descending into mounted filesystems, similar to `find -xdev`. It is enabled by default, so `-o` is only ever explicit. Passing `-m`/`--cross-filesystem` instead scans across mount points; each distinct filesystem encountered then gets its own ratio, cached for the rest of the run. When calibrating, btrfs subvolumes and tmpfs mounts share one calibration per type.
 
 **Aliases**: a large directory reached by several paths (bind mounts, or symlinks under `-f`) is reported once, with a note counting the other paths.
 
 **Deep trees** past `PATH_MAX` are still traversed on Unix: the walker descends component-by-component from the scan root's file descriptor when a full path becomes unusable. Directories that cannot be stat'ed or opened (permissions, races) are counted and summarised at the end of each scan.
 
-**Skipping calibration** is possible by supplying the inode-size-to-entry ratio directly with `-i`. This writes no files and is useful when the ratio is already known from a previous run on the same filesystem. `-i` overrides `-t`; combining the two produces a warning.
+**Calibrating** (`--calibrate`) measures the ratio instead of using the built-in one, for filesystems formatted with unusual options. The options that tune calibration (`-c`, `-n`, `-t`) imply it. Supplying a ratio with `-i` writes no files on any filesystem and overrides calibration; combining the two produces a warning.
 
-**Calibration filename length** (`-n`) sets the length of the names used for the temporary calibration files. The default (24) approximates typical real-world entry names so the measured per-entry cost is representative; raise it for filesystems dominated by long names.
+**Calibration filename length** (`-n`) sets the length of the names used for the temporary calibration files. The default (24) approximates typical real-world entry names so the measured per-entry cost is representative; match it to the names you expect in large directories, since name length affects the estimate more than anything else (except on tmpfs and APFS).
 
 Setting `-p 0` disables periodic status updates.
 
@@ -90,11 +92,15 @@ cargo bench --bench walk
 The two commands measured are the functional equivalents of one another:
 
 ```shell
-findlargedir <root>                                # calibrate, then walk
+findlargedir <root>                                # walk (calibrate first where needed)
 find <root> -xdev -type d -size +200000c           # flag large dir inodes
 ```
 
 ### Results
+
+These figures predate built-in ratios, when every default run calibrated first;
+that is now what `--calibrate` does, and the default on ext4 behaves like the
+`-i` row.
 
 Measured on an 8-core Xeon E5-1630 v3 @ 3.70 GHz, ext4 on local SSD, against
 the kernel tree (≈6,160 directories, 2.0 GB), `find` = GNU findutils 4.9.0.
@@ -110,8 +116,8 @@ walk_linux_kernel/find           time:   [ 80.60 ms   81.03 ms   81.49 ms]
 | Command (warm) | Median | Notes |
 |---|---|---|
 | GNU `find` | **81.0 ms** | read-only `readdir` + `stat`, size filter |
-| `findlargedir` (default) | **107.6 ms** | calibration + parallel walk |
-| `findlargedir -i <ratio>` | **~20–40 ms** | calibration skipped — walk only |
+| `findlargedir --calibrate` | **107.6 ms** | calibration + parallel walk |
+| `findlargedir` (default) or `-i <ratio>` | **~20–40 ms** | walk only |
 
 **Cold cache** — the `walk_linux_kernel_cold` group drops the page, dentry and
 inode caches (`sync; echo 3 > /proc/sys/vm/drop_caches`) before *every*
@@ -125,18 +131,18 @@ walk_linux_kernel_cold/find           time:   [2.3978 s  2.4156 s  2.4342 s]
 
 | Command (cold) | Median | vs `find` |
 |---|---|---|
-| `findlargedir` (default) | **1.87 s** | **1.30× faster** |
+| `findlargedir --calibrate` | **1.87 s** | **1.30× faster** |
 | GNU `find` | **2.42 s** | — |
 
 ### What the numbers mean
 
 The two scenarios tell opposite stories, and both are expected.
 
-**Warm cache — `find` wins (~1.3×).** With every inode already in RAM there is
+**Warm cache — `find` beats a calibrating run (~1.3×).** With every inode already in RAM there is
 no disk latency to hide, so the comparison reduces to raw work done, and a
-default `findlargedir` run does *more*: it first creates and deletes files to
+calibrating `findlargedir` run does *more*: it first creates and deletes files to
 calibrate the filesystem's bytes-per-entry ratio. That one-time write is the
-bulk of its time — skipping it with `-i` (when the ratio is already known)
+bulk of its time — skipping it (the default with a built-in ratio, or `-i`)
 drops the whole run to ~20–40 ms, *faster* than `find`. So the traversal itself
 was never the bottleneck here; calibration was.
 

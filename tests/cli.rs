@@ -17,7 +17,7 @@ use tempfile::TempDir;
 /// the temporary calibration directory is being filled.
 fn spawn_calibrating(root: &Path) -> (Child, BufReader<ChildStdout>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_findlargedir"))
-        .args(["-p", "0"])
+        .args(["-p", "0", "--calibrate"])
         .arg(root)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -69,7 +69,7 @@ fn signals_clean_up_and_set_exit_status() {
 fn inherited_sighup_ignore_is_preserved() {
     let tmp = TempDir::new().unwrap();
     let out = Command::new("sh")
-        .args(["-c", "trap '' HUP; \"$0\" -p 0 \"$1\" & p=$!; sleep 0.3; kill -HUP $p; wait $p"])
+        .args(["-c", "trap '' HUP; \"$0\" --calibrate -p 0 \"$1\" & p=$!; sleep 0.3; kill -HUP $p; wait $p"])
         .arg(env!("CARGO_BIN_EXE_findlargedir"))
         .arg(tmp.path())
         .output()
@@ -83,7 +83,7 @@ fn inherited_sighup_ignore_is_preserved() {
 fn roots_on_one_filesystem_calibrate_once() {
     let (a, b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let out = Command::new(env!("CARGO_BIN_EXE_findlargedir"))
-        .args(["-p", "0"])
+        .args(["-p", "0", "--calibrate"])
         .args([a.path(), b.path()])
         .output()
         .unwrap();
@@ -149,4 +149,22 @@ fn aliased_offender_is_reported_once() {
     let text = scan(&["-f", "-i", "1000000"], tmp.path());
     assert_eq!(text.matches("Found directory").count(), 1, "{text}");
     assert!(text.contains("1 further path"), "{text}");
+}
+
+/// On filesystems with a verified built-in ratio a scan writes nothing unless
+/// calibration is asked for, directly or through one of its options.
+#[test]
+fn known_filesystems_calibrate_only_on_request() {
+    let tmp = TempDir::new().unwrap();
+    let text = scan(&[], tmp.path());
+    let known = ["ext2/3/4", "xfs", "btrfs", "tmpfs", "apfs"];
+    if !known.iter().any(|fs| text.contains(&format!("filesystem {fs}\n"))) {
+        return; // e.g. overlayfs in a container: always calibrated
+    }
+    assert!(!text.contains("Starting test directory"), "{text}");
+    assert!(text.contains("built-in ratio"), "{text}");
+    for args in [&["--calibrate"][..], &["-n", "12"]] {
+        let text = scan(args, tmp.path());
+        assert!(text.contains("Starting test directory"), "{text}");
+    }
 }

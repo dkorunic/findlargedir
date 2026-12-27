@@ -21,11 +21,12 @@ To avoid the very cost it is hunting for — a full *readdir*(3) over a
 multi-million-entry directory can wedge a process in uninterruptible sleep —
 *findlargedir* works in two phases:
 
-. *Calibration.* It creates and then removes empty files on the target
-  filesystem to learn that filesystem's bytes-per-entry inode growth ratio.
+. *Ratio.* It settles how many bytes a directory grows per entry: a built-in
+  value on ext2/3/4, XFS, btrfs, tmpfs and APFS, otherwise (or with
+  *--calibrate*) one measured by creating and removing empty files.
 . *Parallel walk.* It walks the tree with its own work-stealing engine,
   visiting directories only. A directory whose *estimated* entry count (from
-  its inode size and the calibrated ratio) exceeds ten times the blacklist
+  its inode size and that ratio) exceeds ten times the blacklist
   threshold is reported and its subtree is *skipped unread*. Every other
   directory is read, but no further than the blacklist threshold: below it the
   *exact* entry count is known, past it the directory is reported as holding
@@ -45,10 +46,9 @@ descending component-by-component from the scan root's file descriptor.
 Directories that cannot be stat'ed or opened (permissions, races) are counted
 and summarised at the end of each scan.
 
-Calibration writes to the target filesystem, so *findlargedir* generally needs
-to run as a user who can create files there (often *root*). Where calibration is
-impossible (read-only, no permission, out of inodes) a built-in ratio is used
-for ext2/3/4, XFS, btrfs, ZFS, tmpfs and APFS; other filesystem types are
+Calibration writes to the target filesystem, so it needs a user who can create
+files there (often *root*). Where it is impossible (read-only, no permission,
+out of inodes) the built-in ratio is used, for ZFS too; other filesystem types are
 never skipped by size, and only the read limit applies. *-i* skips
 calibration entirely. Each filesystem is calibrated at most once per run.
 
@@ -63,7 +63,7 @@ calibration entirely. Each filesystem is calibrated at most once per run.
 	Do not descend into directories on other filesystems (the default).
 
 *-m*, *--cross-filesystem*
-	Cross mount points. Each filesystem encountered is calibrated separately,
+	Cross mount points. Each filesystem encountered gets its own ratio,
 	since per-entry inode geometry differs between filesystems.
 
 *-x*, *--threads* _N_
@@ -100,6 +100,12 @@ calibration entirely. Each filesystem is calibrated at most once per run.
 
 ## Calibration
 
+*--calibrate*
+	Measure bytes per entry even where a built-in ratio exists, for example on
+	ext4 formatted without dir_index, where the built-in one reads about 30%
+	low. Creates up to 50,000 empty files in a temporary directory. Implied by
+	*-c*, *-n* and *-t*.
+
 *-c*, *--calibration-count* _N_
 	Calibration batch size, raised to a 1000-file minimum. Default: _100_.
 
@@ -116,9 +122,9 @@ calibration entirely. Each filesystem is calibrated at most once per run.
 	subtree-skip heuristic.
 
 *-i*, *--size-inode-ratio* _N_
-	Skip calibration and use _N_ bytes per entry directly (fixed overhead is
-	taken as zero). Overrides *-t*; combining the two produces a warning.
-	Default: _0_ (calibrate normally).
+	Use _N_ bytes per entry instead of a built-in or calibrated ratio (fixed
+	overhead is taken as zero). Overrides the calibration options; combining
+	them produces a warning. Default: _0_ (not set).
 
 ## Output
 
@@ -135,26 +141,32 @@ calibration entirely. Each filesystem is calibrated at most once per run.
 
 # EXAMPLES
 
-Calibrate the filesystem and scan a single tree:
+Scan a single tree:
 
 ```
 findlargedir /var/www
 ```
 
-Scan as *root* so calibration can write to the target filesystem:
+Scan as *root* so every directory can be read:
 
 ```
 sudo findlargedir /
 ```
 
-Skip calibration with a known bytes-per-entry ratio — the fastest mode, useful
-when the ratio for this filesystem is already known:
+Measure the ratio for long file names, such as session files, instead of using
+the built-in one:
 
 ```
-findlargedir -i 1024 /var/www
+findlargedir -n 37 /var/lib/php/sessions
 ```
 
-Cross mount points, calibrating each filesystem it reaches:
+Supply a known bytes-per-entry ratio, so no filesystem is ever written to:
+
+```
+findlargedir -i 47 /var/www
+```
+
+Cross mount points:
 
 ```
 findlargedir -m /

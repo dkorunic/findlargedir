@@ -30,12 +30,13 @@ multi\-million\-entry directory can wedge a process in uninterruptible sleep —
 .PP
 .PD 0
 .IP 1. 4
-\fBCalibration.\&\fR It creates and then removes empty files on the target
-filesystem to learn that filesystem'\&s bytes\-per\-entry inode growth ratio.\&
+\fBRatio.\&\fR It settles how many bytes a directory grows per entry: a built\-in
+value on ext2/3/4, XFS, btrfs, tmpfs and APFS, otherwise (or with
+\fB\-\-calibrate\fR) one measured by creating and removing empty files.\&
 .IP 2. 4
 \fBParallel walk.\&\fR It walks the tree with its own work\-stealing engine,
 visiting directories only.\& A directory whose \fBestimated\fR entry count (from
-its inode size and the calibrated ratio) exceeds ten times the blacklist
+its inode size and that ratio) exceeds ten times the blacklist
 threshold is reported and its subtree is \fBskipped unread\fR.\& Every other
 directory is read, but no further than the blacklist threshold: below it the
 \fBexact\fR entry count is known, past it the directory is reported as holding
@@ -56,10 +57,9 @@ descending component\-by\-component from the scan root'\&s file descriptor.\&
 Directories that cannot be stat'\&ed or opened (permissions, races) are counted
 and summarised at the end of each scan.\&
 .PP
-Calibration writes to the target filesystem, so \fBfindlargedir\fR generally needs
-to run as a user who can create files there (often \fBroot\fR).\& Where calibration is
-impossible (read\-only, no permission, out of inodes) a built\-in ratio is used
-for ext2/3/4, XFS, btrfs, ZFS, tmpfs and APFS; other filesystem types are
+Calibration writes to the target filesystem, so it needs a user who can create
+files there (often \fBroot\fR).\& Where it is impossible (read\-only, no permission,
+out of inodes) the built\-in ratio is used, for ZFS too; other filesystem types are
 never skipped by size, and only the read limit applies.\& \fB\-i\fR skips
 calibration entirely.\& Each filesystem is calibrated at most once per run.\&
 .PP
@@ -79,7 +79,7 @@ Do not descend into directories on other filesystems (the default).\&
 .RE
 \fB\-m\fR, \fB\-\-cross\-filesystem\fR
 .RS 4
-Cross mount points.\& Each filesystem encountered is calibrated separately,
+Cross mount points.\& Each filesystem encountered gets its own ratio,
 since per\-entry inode geometry differs between filesystems.\&
 .PP
 .RE
@@ -127,6 +127,14 @@ directories are always reported on their exact count regardless.\&
 .RE
 .SS Calibration
 .PP
+\fB\-\-calibrate\fR
+.RS 4
+Measure bytes per entry even where a built\-in ratio exists, for example on
+ext4 formatted without dir_index, where the built\-in one reads about 30%
+low.\& Creates up to 50,000 empty files in a temporary directory.\& Implied by
+\fB\-c\fR, \fB\-n\fR and \fB\-t\fR.\&
+.PP
+.RE
 \fB\-c\fR, \fB\-\-calibration\-count\fR \fIN\fR
 .RS 4
 Calibration batch size, raised to a 1000\-file minimum.\& Default: \fI100\fR.\&
@@ -150,9 +158,9 @@ subtree\-skip heuristic.\&
 .RE
 \fB\-i\fR, \fB\-\-size\-inode\-ratio\fR \fIN\fR
 .RS 4
-Skip calibration and use \fIN\fR bytes per entry directly (fixed overhead is
-taken as zero).\& Overrides \fB\-t\fR; combining the two produces a warning.\&
-Default: \fI0\fR (calibrate normally).\&
+Use \fIN\fR bytes per entry instead of a built\-in or calibrated ratio (fixed
+overhead is taken as zero).\& Overrides the calibration options; combining
+them produces a warning.\& Default: \fI0\fR (not set).\&
 .PP
 .RE
 .SS Output
@@ -176,7 +184,7 @@ Print version information and exit.\&
 .RE
 .SH EXAMPLES
 .PP
-Calibrate the filesystem and scan a single tree:
+Scan a single tree:
 .PP
 .nf
 .RS 4
@@ -184,7 +192,7 @@ findlargedir /var/www
 .fi
 .RE
 .PP
-Scan as \fBroot\fR so calibration can write to the target filesystem:
+Scan as \fBroot\fR so every directory can be read:
 .PP
 .nf
 .RS 4
@@ -192,16 +200,24 @@ sudo findlargedir /
 .fi
 .RE
 .PP
-Skip calibration with a known bytes\-per\-entry ratio — the fastest mode, useful
-when the ratio for this filesystem is already known:
+Measure the ratio for long file names, such as session files, instead of using
+the built\-in one:
 .PP
 .nf
 .RS 4
-findlargedir \-i 1024 /var/www
+findlargedir \-n 37 /var/lib/php/sessions
 .fi
 .RE
 .PP
-Cross mount points, calibrating each filesystem it reaches:
+Supply a known bytes\-per\-entry ratio, so no filesystem is ever written to:
+.PP
+.nf
+.RS 4
+findlargedir \-i 47 /var/www
+.fi
+.RE
+.PP
+Cross mount points:
 .PP
 .nf
 .RS 4

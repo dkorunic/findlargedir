@@ -5,9 +5,9 @@
 //! the sibling `minifind` benchmark and <https://github.com/dkorunic/bench_walk>.
 //!
 //! Both run as subprocesses so the comparison is fair (each pays process
-//! startup). `findlargedir` runs with defaults, so every iteration calibrates
-//! (creating/cleaning temp files in the tree) and then walks — the tool's true
-//! end-to-end cost. `find` uses the size filter that approximates the same job.
+//! startup). `findlargedir` runs with defaults: on filesystems with a built-in
+//! ratio it only walks, on others every iteration also calibrates
+//! (creating/cleaning temp files in the tree). `find` uses the size filter that approximates the same job.
 //!
 //! Two groups run: `walk_linux_kernel` (warm cache) and
 //! `walk_linux_kernel_cold`, which frees the page/dentry/inode cache before
@@ -58,8 +58,8 @@ fn prepare_test_dir() -> PathBuf {
     target
 }
 
-/// Scans `root` with the compiled `findlargedir` binary (defaults: calibrates
-/// then walks), discarding output.
+/// Scans `root` with the compiled `findlargedir` binary (defaults),
+/// discarding output.
 fn findlargedir_walk(root: &Path) {
     Command::new(env!("CARGO_BIN_EXE_findlargedir"))
         .arg(root)

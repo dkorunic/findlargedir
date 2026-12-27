@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Error};
 use fs_err as fs;
 use indicatif::ProgressBar;
@@ -57,10 +57,11 @@ const ZFS_MAGIC: u64 = 0x2FC1_2FC1;
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 const APFS_MAGIC: u64 = 0x1A;
 
-/// Bytes per entry to assume where calibration can't run (read-only, no
-/// permission, out of inodes — the last being a likely side effect of the very
-/// directories we hunt). Without a ratio the walk opens black holes too, if only
-/// up to the blacklist threshold. ext4, XFS, tmpfs and APFS were measured with names of
+/// Known bytes per entry, used instead of calibrating (see [`default_ratio`])
+/// and where calibration can't run (read-only, no permission, out of inodes —
+/// the last being a likely side effect of the very directories we hunt). Without
+/// a ratio the walk opens black holes too, if only up to the blacklist
+/// threshold. ext4, XFS, tmpfs and APFS were measured with names of
 /// [`DEFAULT_NAME_LEN`]; btrfs (twice the name length) and ZFS (`st_size` *is*
 /// the entry count) follow from their on-disk accounting.
 fn builtin_ratio(magic: u64) -> Option<u64> {
@@ -73,6 +74,14 @@ fn builtin_ratio(magic: u64) -> Option<u64> {
         ZFS_MAGIC => Some(1),
         _ => None,
     }
+}
+
+/// The [`builtin_ratio`] where it was verified against calibration across mkfs
+/// and mount options: it agrees within a few percent, far less than the error
+/// name length causes either way, so writing 50k files buys nothing. ZFS is
+/// left out as untested.
+fn default_ratio(magic: u64) -> Option<u64> {
+    builtin_ratio(magic).filter(|_| magic != ZFS_MAGIC)
 }
 
 /// Filesystems whose directory size is a fixed formula over the entries, so
@@ -90,10 +99,12 @@ struct Cache {
     fallbacks: AHashMap<u64, Calibration>,
     /// Successful calibrations of [`has_fixed_geometry`] filesystems, by magic.
     by_type: AHashMap<u64, Calibration>,
+    /// Filesystem types whose built-in ratio was already announced.
+    announced: AHashSet<u64>,
 }
 
-/// Calibrates each filesystem at most once per run, whether reached as a scan
-/// root or by crossing a mount point.
+/// Settles each filesystem's [`Calibration`] once per run, whether reached as a
+/// scan root or by crossing a mount point.
 pub struct Calibrator<'a> {
     args: &'a args::Args,
     shutdown: &'a AtomicBool,
@@ -111,8 +122,8 @@ impl<'a> Calibrator<'a> {
         self.cache.lock().unwrap().fallbacks.clear();
     }
 
-    /// Calibration for device `dev`, measured in a temp dir under `dir` on
-    /// first encounter. `spinner` is paused meanwhile so calibration's messages
+    /// Calibration for device `dev`: the [`default_ratio`] unless calibration
+    /// was asked for, else measured in a temp dir under `dir` on first encounter. `spinner` is paused meanwhile so calibration's messages
     /// render cleanly. A fixed `-i` ratio short-circuits without touching the
     /// filesystem. Precondition: gate behind the filesystem-boundary check so a
     /// filesystem that would be skipped is never written to.
@@ -136,6 +147,23 @@ impl<'a> Calibrator<'a> {
         }
 
         let magic = fs_magic(dir);
+        if !self.args.calibrate
+            && let Some(m) = magic
+            && let Some(per_entry) = default_ratio(m)
+        {
+            if cache.announced.insert(m) {
+                spinner.suspend(|| {
+                    crate::outln!(
+                        "Using built-in ratio of {per_entry} bytes per entry \
+                         for {}, --calibrate measures it instead",
+                        fs_type_from_magic(m)
+                    );
+                });
+            }
+            let cal = Calibration { per_entry, overhead: 0 };
+            cache.by_dev.insert(dev, cal);
+            return cal;
+        }
         let shared = magic.filter(|&m| has_fixed_geometry(m));
         let known = shared.and_then(|m| cache.by_type.get(&m).copied());
         let measured =
@@ -426,6 +454,7 @@ mod tests {
 
     fn make_args(calibration_count: u64) -> Arc<Args> {
         Arc::new(Args {
+            calibrate: true,
             calibration_count,
             calibration_name_length: super::DEFAULT_NAME_LEN,
             threads: 2,
@@ -599,6 +628,24 @@ mod tests {
                 first,
                 cx.resolve(99, std::path::Path::new("/nonexistent"), &pb)
             );
+        }
+
+        /// ZFS and unknown types are measured even by default; the verified ones
+        /// are not written to, whatever the state of the directory.
+        #[test]
+        fn verified_filesystems_need_no_calibration() {
+            use super::super::{
+                APFS_MAGIC, BTRFS_MAGIC, EXT_MAGIC, TMPFS_MAGIC, XFS_MAGIC,
+                ZFS_MAGIC, default_ratio,
+            };
+
+            for m in
+                [EXT_MAGIC, XFS_MAGIC, BTRFS_MAGIC, TMPFS_MAGIC, APFS_MAGIC]
+            {
+                assert!(default_ratio(m).is_some(), "{m:#x}");
+            }
+            assert_eq!(default_ratio(ZFS_MAGIC), None);
+            assert_eq!(default_ratio(0x6969), None);
         }
 
         /// A failure is remembered while one root is scanned, but the next root
