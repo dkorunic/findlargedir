@@ -21,3 +21,7 @@ include = ["man/findlargedir.1"]
 tap = "dkorunic/homebrew-tap"
 # Publish jobs to run in CI
 publish-jobs = ["homebrew"]
+
+# dist defaults to macos-14, which GitHub no longer provides
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
