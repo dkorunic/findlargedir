@@ -31,8 +31,9 @@ multi\-million\-entry directory can wedge a process in uninterruptible sleep —
 .PD 0
 .IP 1. 4
 \fBRatio.\&\fR It settles how many bytes a directory grows per entry: a built\-in
-value on ext2/3/4, XFS, btrfs, tmpfs and APFS, otherwise (or with
-\fB\-\-calibrate\fR) one measured by creating and removing empty files.\&
+value on ext2/3/4, XFS, btrfs, tmpfs, overlayfs and APFS, otherwise (or with
+\fB\-\-calibrate\fR) one measured by creating and removing empty files.\& Kernel
+pseudo\-filesystems such as /proc and /sys are never written to.\&
 .IP 2. 4
 \fBParallel walk.\&\fR It walks the tree with its own work\-stealing engine,
 visiting directories only.\& A directory whose \fBestimated\fR entry count (from

@@ -157,14 +157,27 @@ fn aliased_offender_is_reported_once() {
 fn known_filesystems_calibrate_only_on_request() {
     let tmp = TempDir::new().unwrap();
     let text = scan(&[], tmp.path());
-    let known = ["ext2/3/4", "xfs", "btrfs", "tmpfs", "apfs"];
+    let known = ["ext2/3/4", "xfs", "btrfs", "tmpfs", "apfs", "overlayfs"];
     if !known.iter().any(|fs| text.contains(&format!("filesystem {fs}\n"))) {
-        return; // e.g. overlayfs in a container: always calibrated
+        return; // no built-in ratio: always calibrated
     }
     assert!(!text.contains("Starting test directory"), "{text}");
     assert!(text.contains("built-in ratio"), "{text}");
     for args in [&["--calibrate"][..], &["-n", "12"]] {
         let text = scan(args, tmp.path());
         assert!(text.contains("Starting test directory"), "{text}");
+    }
+}
+
+/// Kernel pseudo-filesystems are never calibrated, not even on request: a
+/// `mkdir` in cgroupfs creates a cgroup, and cleanup can't remove it.
+#[cfg(target_os = "linux")]
+#[test]
+fn pseudo_filesystems_are_never_calibrated() {
+    for args in [&[][..], &["--calibrate"]] {
+        let text = scan(args, Path::new("/proc/self/fdinfo"));
+        assert!(text.contains("completed"), "{text}");
+        assert!(!text.contains("Starting test directory"), "{text}");
+        assert!(!text.contains("cannot calibrate"), "{text}");
     }
 }

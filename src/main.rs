@@ -305,7 +305,8 @@ mod tests {
             std::fs::write(&file, b"x").unwrap();
             let root = tmp.path().join("root");
             std::fs::create_dir(&root).unwrap();
-            let meta = std::fs::metadata(&root).unwrap();
+            // The file's own device: overlayfs reports files on another one.
+            let meta = std::fs::metadata(&file).unwrap();
 
             let mut a = base_args();
             a.calibration_path = Some(file);

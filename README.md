@@ -14,7 +14,7 @@
 
 Such directories mostly **cannot shrink back** even after their contents are cleaned up, because most Linux and Unix filesystems do not support directory inode shrinking (ext3/ext4 being a prime example). This situation commonly arises with forgotten web session directories (e.g. PHP session folders with GC intervals set to several days), CMS cache and compiled template directories, or POSIX filesystem emulations over object storage.
 
-The program identifies these directories from the size of their inode, using the filesystem's **bytes-per-entry ratio**. For ext2/3/4, XFS, btrfs, tmpfs and APFS that ratio is **built in**, so a scan writes nothing. On any other filesystem, or with `--calibrate`, it is measured by **calibration**: files are created (in order, up to a fixed budget) in a temporary directory on the target filesystem, and a line is fitted to how the directory's inode size grows.
+The program identifies these directories from the size of their inode, using the filesystem's **bytes-per-entry ratio**. For ext2/3/4, XFS, btrfs, tmpfs, overlayfs and APFS that ratio is **built in**, so a scan writes nothing. On any other filesystem except kernel pseudo-filesystems (`/proc`, `/sys`, …), which are never written to, or with `--calibrate`, it is measured by **calibration**: files are created (in order, up to a fixed budget) in a temporary directory on the target filesystem, and a line is fitted to how the directory's inode size grows.
 
 It then uses that ratio to **estimate** each directory's entry count from a single `O(1)` `stat`, so it can decide whether to descend a directory or **skip** an entire subtree — without ever performing the expensive full directory read that would freeze the process on a black hole. Only a directory estimated at more than **10 times** the blacklist threshold is skipped this way. Every other directory is read, but **no further than the threshold**: below it you get the **exact** entry count, harvested for free from the traversal, and past it "at least" the threshold plus the size-based figure. The estimate alone is never trusted with a borderline directory (it is only approximate: past deletions and names longer than about 24 characters inflate it, shorter names deflate it). While many tools exist to scan filesystems (`find`, `du`, `ncdu`, etc.), none of them use heuristics to skip expensive lookups because they are designed for **full accuracy**. This tool is instead designed to use heuristics and alert on problems **without getting stuck** on the very directories it is trying to find.
 
@@ -26,6 +26,7 @@ By default, the program **does not follow symlinks** (use `-f` to enable). Calib
 
 - Calibration, on filesystems without a built-in ratio or with `--calibrate`, creates a temporary directory of up to 50,000 empty files and removes it afterwards. `-i` avoids it everywhere.
 - The built-in ratio reads about 30% low on ext4 formatted without `dir_index`; use `--calibrate` there.
+- On overlayfs, a directory merged from several layers reports only the topmost layer's size, so its size-based figure can be far too low. Reading still stops at the blacklist threshold.
 - Accurate mode (`-a`) reads directories past the blacklist threshold in full to get an exact count, which can stall the process on a true black hole. Directories below the threshold are counted exactly without it.
 - Without `-a`, subdirectories listed after the point where reading stopped are not scanned.
 
@@ -162,7 +163,3 @@ single inode size and moves on. There the modest 1.3× widens into the
 order-of-magnitude range, and grows further on slow or high-latency storage
 (spinning disks, RAID, network/object filesystems) — the workloads the tool is
 built for.
-
-## Star history
-
-[![Star History Chart](https://star-history.dera.page/svg?repos=dkorunic/findlargedir&type=Date)](https://star-history.com/#dkorunic/findlargedir&Date)

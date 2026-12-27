@@ -22,8 +22,9 @@ multi-million-entry directory can wedge a process in uninterruptible sleep —
 *findlargedir* works in two phases:
 
 . *Ratio.* It settles how many bytes a directory grows per entry: a built-in
-  value on ext2/3/4, XFS, btrfs, tmpfs and APFS, otherwise (or with
-  *--calibrate*) one measured by creating and removing empty files.
+  value on ext2/3/4, XFS, btrfs, tmpfs, overlayfs and APFS, otherwise (or with
+  *--calibrate*) one measured by creating and removing empty files. Kernel
+  pseudo-filesystems such as /proc and /sys are never written to.
 . *Parallel walk.* It walks the tree with its own work-stealing engine,
   visiting directories only. A directory whose *estimated* entry count (from
   its inode size and that ratio) exceeds ten times the blacklist

@@ -45,7 +45,7 @@ pub struct Calibration {
 }
 
 impl Calibration {
-    /// Flagging-disabled sentinel: degenerate filesystem, interrupted
+    /// Flagging-disabled sentinel: degenerate or pseudo-filesystem, interrupted
     /// calibration, or a failed one on a filesystem [`builtin_ratio`] lacks.
     pub const DISABLED: Self = Self { per_entry: 0, overhead: 0 };
 }
@@ -56,6 +56,7 @@ const BTRFS_MAGIC: u64 = 0x9123_683E;
 const ZFS_MAGIC: u64 = 0x2FC1_2FC1;
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 const APFS_MAGIC: u64 = 0x1A;
+const OVERLAY_MAGIC: u64 = 0x794C_7630;
 
 /// Known bytes per entry, used instead of calibrating (see [`default_ratio`])
 /// and where calibration can't run (read-only, no permission, out of inodes —
@@ -63,13 +64,17 @@ const APFS_MAGIC: u64 = 0x1A;
 /// a ratio the walk opens black holes too, if only up to the blacklist
 /// threshold. ext4, XFS, tmpfs and APFS were measured with names of
 /// [`DEFAULT_NAME_LEN`]; btrfs (twice the name length) and ZFS (`st_size` *is*
-/// the entry count) follow from their on-disk accounting.
+/// the entry count) follow from their on-disk accounting. overlayfs passes on
+/// the size its backing filesystem reports, so it gets a value between ext4 and
+/// XFS. A directory merged from several layers shows only the topmost layer's
+/// size and reads far too low; the read limit still bounds those.
 fn builtin_ratio(magic: u64) -> Option<u64> {
     match magic {
         EXT_MAGIC => Some(47),
         XFS_MAGIC => Some(41),
         BTRFS_MAGIC => Some(48),
         APFS_MAGIC => Some(32),
+        OVERLAY_MAGIC => Some(44),
         TMPFS_MAGIC => Some(20),
         ZFS_MAGIC => Some(1),
         _ => None,
@@ -82,6 +87,32 @@ fn builtin_ratio(magic: u64) -> Option<u64> {
 /// left out as untested.
 fn default_ratio(magic: u64) -> Option<u64> {
     builtin_ratio(magic).filter(|_| magic != ZFS_MAGIC)
+}
+
+/// Kernel pseudo-filesystems: directory size says nothing about entries, and
+/// creating files is refused or has side effects — a `mkdir` in cgroupfs makes a
+/// cgroup that `TempDir` cannot remove again.
+fn is_pseudo(magic: u64) -> bool {
+    matches!(
+        magic,
+        0x9FA0 // proc
+            | 0x6265_6572 // sysfs
+            | 0x6367_7270 // cgroup2
+            | 0x0027_E0EB // cgroup
+            | 0x6265_6570 // configfs
+            | 0x6462_6720 // debugfs
+            | 0x7472_6163 // tracefs
+            | 0x7363_6673 // securityfs
+            | 0xF97C_FF8C // selinuxfs
+            | 0xDE5E_81E4 // efivarfs
+            | 0x6165_676C // pstore
+            | 0xCAFE_4A11 // bpf
+            | 0x1CD1 // devpts
+            | 0x1980_0202 // mqueue
+            | 0x9584_58F6 // hugetlbfs
+            | 0x4249_4E4D // binfmt_misc
+            | 0x6573_5543 // fusectl
+    )
 }
 
 /// Filesystems whose directory size is a fixed formula over the entries, so
@@ -123,7 +154,7 @@ impl<'a> Calibrator<'a> {
     }
 
     /// Calibration for device `dev`: the [`default_ratio`] unless calibration
-    /// was asked for, else measured in a temp dir under `dir` on first encounter. `spinner` is paused meanwhile so calibration's messages
+    /// was asked for, disabled on pseudo-filesystems, else measured in a temp dir under `dir` on first encounter. `spinner` is paused meanwhile so calibration's messages
     /// render cleanly. A fixed `-i` ratio short-circuits without touching the
     /// filesystem. Precondition: gate behind the filesystem-boundary check so a
     /// filesystem that would be skipped is never written to.
@@ -147,6 +178,10 @@ impl<'a> Calibrator<'a> {
         }
 
         let magic = fs_magic(dir);
+        if magic.is_some_and(is_pseudo) {
+            cache.by_dev.insert(dev, Calibration::DISABLED);
+            return Calibration::DISABLED;
+        }
         if !self.args.calibrate
             && let Some(m) = magic
             && let Some(per_entry) = default_ratio(m)
@@ -298,7 +333,7 @@ fn fs_type_from_magic(magic: u64) -> String {
         0x6969 => "nfs",
         0xFF53_4D42 => "cifs",
         0xFE53_4D42 => "smb2",
-        0x794C_7630 => "overlayfs",
+        OVERLAY_MAGIC => "overlayfs",
         0x6573_5546 => "fuse",
         0x7371_7368 => "squashfs",
         0x5265_4973 => "reiserfs",
@@ -562,9 +597,11 @@ mod tests {
             let tmp = TempDir::new().unwrap();
             // ext4 hashes names with a per-filesystem random seed: at the tests'
             // reduced FILE_CAP that alone moves the estimate by up to 20%.
-            if super::super::fs_magic(tmp.path())
-                == Some(super::super::EXT_MAGIC)
-            {
+            // overlayfs may sit on top of it.
+            if matches!(
+                super::super::fs_magic(tmp.path()),
+                Some(super::super::EXT_MAGIC | super::super::OVERLAY_MAGIC)
+            ) {
                 return;
             }
             let stop = AtomicBool::new(false);
@@ -635,13 +672,18 @@ mod tests {
         #[test]
         fn verified_filesystems_need_no_calibration() {
             use super::super::{
-                APFS_MAGIC, BTRFS_MAGIC, EXT_MAGIC, TMPFS_MAGIC, XFS_MAGIC,
-                ZFS_MAGIC, default_ratio,
+                APFS_MAGIC, BTRFS_MAGIC, EXT_MAGIC, OVERLAY_MAGIC,
+                TMPFS_MAGIC, XFS_MAGIC, ZFS_MAGIC, default_ratio,
             };
 
-            for m in
-                [EXT_MAGIC, XFS_MAGIC, BTRFS_MAGIC, TMPFS_MAGIC, APFS_MAGIC]
-            {
+            for m in [
+                EXT_MAGIC,
+                XFS_MAGIC,
+                BTRFS_MAGIC,
+                TMPFS_MAGIC,
+                APFS_MAGIC,
+                OVERLAY_MAGIC,
+            ] {
                 assert!(default_ratio(m).is_some(), "{m:#x}");
             }
             assert_eq!(default_ratio(ZFS_MAGIC), None);
