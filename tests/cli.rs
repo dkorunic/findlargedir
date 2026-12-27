@@ -91,3 +91,62 @@ fn roots_on_one_filesystem_calibrate_once() {
     assert_eq!(text.matches("Starting test directory").count(), 1, "{text}");
     assert_eq!(text.matches("completed").count(), 2, "{text}");
 }
+
+/// Creates `dir` holding `n` empty files with names of `len` characters.
+fn fill(dir: &Path, n: usize, len: usize) {
+    std::fs::create_dir_all(dir).unwrap();
+    for i in 0..n {
+        std::fs::write(dir.join(format!("{i:0len$}")), b"").unwrap();
+    }
+}
+
+/// Runs a scan with small thresholds and returns its stdout.
+fn scan(args: &[&str], root: &Path) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_findlargedir"))
+        .args(["-p", "0", "-A", "100", "-B", "1000"])
+        .args(args)
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// A size estimate over the limit (here forced by a low ratio, in the field by
+/// long names) must not hide what lies below a directory that is really fine.
+#[test]
+fn overestimated_directory_does_not_hide_its_subtree() {
+    let tmp = TempDir::new().unwrap();
+    let web = tmp.path().join("web");
+    fill(&web, 750, 37);
+    fill(&web.join("sub/bad"), 200, 8);
+    let text = scan(&["-i", "10"], tmp.path());
+    assert!(text.contains("sub/bad with inode"), "{text}");
+    assert!(text.contains("751.00"), "{text}");
+}
+
+/// Reading stops just past the limit even when the estimate raised no
+/// suspicion; `-a` opts into the full, exact count.
+#[test]
+fn reading_stops_past_the_limit_unless_accurate() {
+    let tmp = TempDir::new().unwrap();
+    fill(&tmp.path().join("big"), 3000, 8);
+    // A huge ratio estimates every directory as empty.
+    let text = scan(&["-i", "1000000"], tmp.path());
+    assert!(text.contains("at least "), "{text}");
+    let text = scan(&["-a", "-i", "1000000"], tmp.path());
+    assert!(!text.contains("at least "), "{text}");
+    assert!(text.contains("3.00 k"), "{text}");
+}
+
+/// One directory reached by two paths is one offender.
+#[test]
+fn aliased_offender_is_reported_once() {
+    let tmp = TempDir::new().unwrap();
+    let big = tmp.path().join("big");
+    fill(&big, 200, 8);
+    std::os::unix::fs::symlink(&big, tmp.path().join("alias")).unwrap();
+    let text = scan(&["-f", "-i", "1000000"], tmp.path());
+    assert_eq!(text.matches("Found directory").count(), 1, "{text}");
+    assert!(text.contains("1 further path"), "{text}");
+}

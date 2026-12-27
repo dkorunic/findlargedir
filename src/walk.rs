@@ -6,6 +6,7 @@ use std::fs::Metadata;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -36,31 +37,77 @@ pub const BLACKLIST_COUNT: u64 = 100_000;
 /// Default seconds between progress updates.
 pub const STATUS_SECONDS: u64 = 20;
 
-/// Picks the `Calibration` for a directory's filesystem, since per-entry
-/// geometry differs per fs. The scan-root fs uses the up-front `root` with no
-/// locking (the common path); others are crossed only when `--one-filesystem`
-/// is off.
-struct CalContext<'a> {
+/// A directory is refused unread only when its size suggests more than this many
+/// times the blacklist threshold. Below that the estimate is too coarse to
+/// condemn a whole subtree (name length alone moves it by ±50%), so it is opened
+/// and read up to the threshold instead.
+const UNREAD_FACTOR: u64 = 10;
+
+/// State of one scan root shared by the walk's callbacks.
+struct ScanContext<'a> {
     root_dev: u64,
     root: Calibration,
     calibrator: &'a Calibrator<'a>,
     // Clone of the scan spinner, paused while a foreign fs is calibrated.
     scan_pb: ProgressBar,
+    /// Offenders printed so far, as (dev, ino, size). Size guards against
+    /// overlayfs handing out one inode number twice.
+    reported: Mutex<AHashSet<(u64, u64, u64)>>,
+    /// Further paths to a directory in `reported`.
+    aliases: AtomicU64,
 }
 
-impl CalContext<'_> {
+impl<'a> ScanContext<'a> {
+    fn new(
+        root_dev: u64,
+        root: Calibration,
+        calibrator: &'a Calibrator<'a>,
+        scan_pb: ProgressBar,
+    ) -> Self {
+        Self {
+            root_dev,
+            root,
+            calibrator,
+            scan_pb,
+            reported: Mutex::default(),
+            aliases: AtomicU64::new(0),
+        }
+    }
+
+    /// Calibration for a directory's filesystem, since per-entry geometry
+    /// differs per fs. The scan-root fs uses the up-front `root` with no locking
+    /// (the common path); others are crossed only when `--one-filesystem` is
+    /// off.
     fn resolve(&self, dev: u64, sample_path: &Path) -> Calibration {
         if dev == self.root_dev {
             return self.root;
         }
         self.calibrator.resolve(dev, sample_path, &self.scan_pb)
     }
+
+    /// Entry count suggested by the directory's size, `None` where flagging is
+    /// disabled (interrupted or degenerate calibration).
+    fn estimate(&self, info: &engine::DirInfo) -> Option<u64> {
+        let cal = self.resolve(info.dev, info.path);
+        info.size.saturating_sub(cal.overhead).checked_div(cal.per_entry)
+    }
+
+    /// Whether this is the first path to reach the directory; bind mounts and
+    /// followed symlinks lead to one more than once.
+    fn first_report(&self, info: &engine::DirInfo) -> bool {
+        let key = (info.dev, info.ino, info.size);
+        let first = self.reported.lock().unwrap().insert(key);
+        if !first {
+            self.aliases.fetch_add(1, Ordering::Relaxed);
+        }
+        first
+    }
 }
 
 /// Walks `path` in parallel and returns the number of directories analyzed.
-/// Each descended directory is flagged on its exact entry count; a subtree whose
-/// *estimated* count exceeds the blacklist threshold is skipped unread (and
-/// reported from the estimate). The walk stops early once `shutdown_walk` is set.
+/// Each descended directory is flagged on its live entry count, read up to the
+/// blacklist threshold (in full with `-a`); one whose *estimated* count exceeds
+/// that by [`UNREAD_FACTOR`] is skipped unread and reported from the estimate. The walk stops early once `shutdown_walk` is set.
 pub fn parallel_search(
     path: &Path,
     path_metadata: &Metadata,
@@ -101,24 +148,18 @@ pub fn parallel_search(
         (tx, handle)
     });
 
-    let cal = CalContext {
-        root_dev: crate::compat::dev(path_metadata),
-        root: calibration,
+    let cx = ScanContext::new(
+        crate::compat::dev(path_metadata),
+        calibration,
         calibrator,
-        scan_pb: scan_pb.clone(),
+        scan_pb.clone(),
+    );
+    let classify = |info: &engine::DirInfo| {
+        classify_dir(info, &cx, args, skip_path, &dir_count)
     };
-    let classify = |info: engine::DirInfo| {
-        classify_dir(&info, &cal, args, skip_path, &dir_count)
+    let report = |info: &engine::DirInfo, entries: u64, complete: bool| {
+        report_dir(info, &cx, entries, complete, args);
     };
-    let report =
-        |path: &Path, ino: u64, size: u64, entries: u64, complete: bool| {
-            let count = if complete {
-                Count::Exact(entries)
-            } else {
-                Count::AtLeast(entries)
-            };
-            report_dir(path, ino, size, count, args);
-        };
 
     let stats = engine::WalkStats::default();
     engine::walk_dirs(
@@ -163,21 +204,28 @@ pub fn parallel_search(
         );
     }
 
+    let aliases = cx.aliases.load(Ordering::Relaxed);
+    if aliases > 0 {
+        outln!(
+            "Note: {aliases} further path(s) to directories reported above \
+             omitted (bind mounts or symlinks)"
+        );
+    }
+
     dir_count.load(Ordering::Relaxed)
 }
 
 /// Decides, from a single `stat` and before reading, whether to descend a
-/// directory. Skips a subtree whose *estimated* entry count exceeds the
-/// blacklist threshold — the one case the size heuristic must handle alone,
-/// since reading a true black hole is the cost we refuse to pay. Everything else
-/// descends and is judged on its exact count by [`report_dir`]. A blacklisted
-/// (skipped) subtree is reported here from the estimate, or, with `-a`, an
-/// exact count via the walk's leaf (`O_NOFOLLOW`, so a mid-scan swap to a
-/// symlink errors out instead of counting the wrong tree) the caller opts
-/// into despite the cost.
+/// directory and how far to read it. Only an estimate beyond [`UNREAD_FACTOR`]
+/// times the blacklist threshold skips a subtree unread: opening a directory
+/// that large is the cost we refuse to pay. Everything else descends, reading
+/// stops past the threshold, and [`report_dir`] judges what was counted. That
+/// bound also covers filesystems without a ratio. `-a` lifts it, and gets a
+/// skipped directory counted via the walk's leaf (`O_NOFOLLOW`, so a mid-scan
+/// swap to a symlink errors out instead of counting the wrong tree).
 fn classify_dir(
     info: &engine::DirInfo,
-    cal: &CalContext,
+    cx: &ScanContext,
     args: &Args,
     skip_path: &AHashSet<PathBuf>,
     dir_count: &AtomicU64,
@@ -195,7 +243,7 @@ fn classify_dir(
     }
 
     // Don't cross mount points when confined to one filesystem.
-    if args.one_filesystem && info.dev != cal.root_dev {
+    if args.one_filesystem && info.dev != cx.root_dev {
         outln!(
             "Identified filesystem boundary at {}, filesystem {}, skipping (use -m/--cross-filesystem to cross)",
             full_path.display(),
@@ -209,17 +257,9 @@ fn classify_dir(
     dir_count.fetch_add(1, Ordering::Relaxed);
 
     // After the boundary check, so we never calibrate a fs we'd skip.
-    let calibration = cal.resolve(info.dev, full_path);
-
-    // Zero per-entry (interrupted/degenerate calibration) disables skipping;
-    // descend and let the exact count speak.
-    if calibration.per_entry == 0 {
-        return engine::Decision::Descend;
-    }
-    let approx_files =
-        info.size.saturating_sub(calibration.overhead) / calibration.per_entry;
-
-    if approx_files > args.blacklist_threshold {
+    let unread_above = args.blacklist_threshold.saturating_mul(UNREAD_FACTOR);
+    if let Some(approx_files) = cx.estimate(info).filter(|&n| n > unread_above)
+    {
         let count = if args.accurate {
             match info.count_entries() {
                 Ok(n) => Count::Exact(n),
@@ -234,12 +274,16 @@ fn classify_dir(
         } else {
             Count::Estimate(approx_files)
         };
-        print_offender(full_path, info.ino, info.size, count, true);
+        if cx.first_report(info) {
+            print_offender(info, count, true);
+        }
 
         return engine::Decision::Skip;
     }
 
-    engine::Decision::Descend
+    let limit =
+        if args.accurate { u64::MAX } else { args.blacklist_threshold };
+    engine::Decision::Descend { limit }
 }
 
 /// Severity of a directory's entry count against the thresholds, or `None` when
@@ -266,67 +310,81 @@ fn offender_tier(count: u64, alert: u64, blacklist: u64) -> Option<Tier> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Count {
     Exact(u64),
-    /// Enumeration was interrupted or failed part-way.
-    AtLeast(u64),
+    /// Enumeration stopped at the limit, was interrupted or failed part-way.
+    /// `by_size` is the size-based estimate where it says more than `seen`.
+    AtLeast {
+        seen: u64,
+        by_size: Option<u64>,
+    },
     /// Derived from the directory's size; off in either direction. Names longer
     /// than calibrated ones or past deletions inflate it, shorter names deflate.
     Estimate(u64),
 }
 
-impl Count {
-    fn value(self) -> u64 {
-        match self {
-            Self::Exact(n) | Self::AtLeast(n) | Self::Estimate(n) => n,
-        }
-    }
-}
-
 /// Reports a descended directory on its live entry count, harvested for free
 /// from the enumeration the walk already performs. Red above the blacklist
-/// threshold, yellow above the alert threshold, silent below. Judging the alert
-/// tier on truth rather than the estimate is what stops size-inflated
+/// threshold, yellow above the alert threshold, silent below. Judging the tier
+/// on what was counted rather than the estimate is what stops size-inflated
 /// directories — e.g. ones whose blocks never shrank after deletions — from
 /// raising false alarms.
-fn report_dir(path: &Path, ino: u64, size: u64, count: Count, args: &Args) {
-    let Some(tier) = offender_tier(
-        count.value(),
-        args.alert_threshold,
-        args.blacklist_threshold,
-    ) else {
+fn report_dir(
+    info: &engine::DirInfo,
+    cx: &ScanContext,
+    entries: u64,
+    complete: bool,
+    args: &Args,
+) {
+    let Some(tier) =
+        offender_tier(entries, args.alert_threshold, args.blacklist_threshold)
+    else {
         return;
     };
-    print_offender(path, ino, size, count, tier == Tier::Blacklist);
+    if !cx.first_report(info) {
+        return;
+    }
+    let count = if complete {
+        Count::Exact(entries)
+    } else {
+        let by_size = cx.estimate(info).filter(|&n| n > entries);
+        Count::AtLeast { seen: entries, by_size }
+    };
+    print_offender(info, count, tier == Tier::Blacklist);
 }
 
 /// Prints a flagged directory, coloured red for a blacklist hit or yellow for
 /// an alert.
-fn print_offender(
-    full_path: &Path,
-    ino: u64,
-    size: u64,
-    count: Count,
-    red: bool,
-) {
+fn print_offender(info: &engine::DirInfo, count: Count, red: bool) {
     outln!(
         "Found directory {} with inode number {}, inode size {} and {}",
-        full_path.display(),
-        ino,
-        HumanBytes(size),
+        info.path.display(),
+        info.ino,
+        HumanBytes(info.size),
         describe_count(count, red)
     );
 }
 
 #[allow(clippy::cast_precision_loss)]
 fn describe_count(count: Count, red: bool) -> String {
-    let human = FORMATTER.with(|f| f.format(count.value() as f64));
-    let human =
-        if red { human.red().to_string() } else { human.yellow().to_string() };
+    let human = |n: u64| FORMATTER.with(|f| f.format(n as f64));
+    let paint = |n: u64| {
+        let text = human(n);
+        if red { text.red().to_string() } else { text.yellow().to_string() }
+    };
     match count {
-        Count::Exact(_) => format!("{human} files"),
-        Count::AtLeast(_) => {
-            format!("at least {human} files (incomplete count)")
+        Count::Exact(n) => format!("{} files", paint(n)),
+        Count::AtLeast { seen, by_size: Some(n) } => {
+            format!(
+                "at least {} files (about {} by size)",
+                paint(seen),
+                human(n)
+            )
         }
-        Count::Estimate(_) => format!("{human} files (size-based estimate)"),
+        Count::AtLeast { seen, by_size: None } => {
+            format!("at least {} files (not read in full)", paint(seen))
+        }
+        Count::Estimate(n) => {
+            format!("{} files (size-based estimate)", paint(n))
+        }
     }
 }
 
@@ -339,7 +397,7 @@ mod tests {
     use ahash::AHashSet;
     use tempfile::TempDir;
 
-    use super::{CalContext, classify_dir, engine, parallel_search};
+    use super::{ScanContext, classify_dir, engine, parallel_search};
     use crate::args::Args;
     use crate::calibrate::{Calibration, Calibrator};
 
@@ -370,13 +428,14 @@ mod tests {
     fn root_device_is_not_recalibrated() {
         let args = make_args(10_000, 100_000, false);
         let sd = no_shutdown();
+        let calibrator = Calibrator::new(&args, &sd);
         let root = Calibration { per_entry: 42, overhead: 9 };
-        let cx = CalContext {
-            root_dev: 7,
+        let cx = ScanContext::new(
+            7,
             root,
-            calibrator: &Calibrator::new(&args, &sd),
-            scan_pb: indicatif::ProgressBar::hidden(),
-        };
+            &calibrator,
+            indicatif::ProgressBar::hidden(),
+        );
         assert_eq!(cx.resolve(7, Path::new("/nonexistent")), root);
     }
 
@@ -386,9 +445,11 @@ mod tests {
         use super::{Count, describe_count};
 
         assert!(describe_count(Count::Exact(5), true).ends_with(" files"));
-        assert!(
-            describe_count(Count::AtLeast(5), true).starts_with("at least ")
-        );
+        for by_size in [None, Some(9)] {
+            let text =
+                describe_count(Count::AtLeast { seen: 5, by_size }, true);
+            assert!(text.starts_with("at least "), "{text}");
+        }
         assert!(
             describe_count(Count::Estimate(5), true)
                 .ends_with("(size-based estimate)")
@@ -436,20 +497,20 @@ mod tests {
             Calibration { per_entry, overhead }
         }
 
-        /// A single-filesystem `CalContext`: `resolve` returns `root` for the
+        /// A single-filesystem `ScanContext`: `resolve` returns `root` for the
         /// scan-root device and never calibrates, which is all these tests need
         /// (per-filesystem calibration is covered in `mod cal_context`).
         fn ctx<'a>(
             root_dev: u64,
             root: Calibration,
             calibrator: &'a Calibrator<'a>,
-        ) -> CalContext<'a> {
-            CalContext {
+        ) -> ScanContext<'a> {
+            ScanContext::new(
                 root_dev,
                 root,
                 calibrator,
-                scan_pb: indicatif::ProgressBar::hidden(),
-            }
+                indicatif::ProgressBar::hidden(),
+            )
         }
 
         /// Most classify tests never take the accurate branch, so the counter
@@ -472,8 +533,8 @@ mod tests {
         /// Guards against dropping the subtraction or using the wrong field.
         #[test]
         fn overhead_is_subtracted_before_dividing() {
-            // per_entry=1, blacklist=100, alert never fires.
-            // (1050-1000)/1 = 50 (≤100) → Descend; raw 1050 would Skip.
+            // per_entry=1, blacklist=100, so unread above 1000.
+            // (1050-1000)/1 = 50 → Descend; raw 1050 would Skip.
             let args = make_args(u64::MAX, 100, false);
             let sd = no_shutdown();
             let count = AtomicU64::new(0);
@@ -491,7 +552,7 @@ mod tests {
                 &AHashSet::new(),
                 &count,
             );
-            assert!(matches!(d, engine::Decision::Descend));
+            assert!(matches!(d, engine::Decision::Descend { .. }));
             assert_eq!(count.load(Ordering::Relaxed), 1);
         }
 
@@ -516,14 +577,14 @@ mod tests {
                 &AHashSet::new(),
                 &count,
             );
-            assert!(matches!(d, engine::Decision::Descend));
+            assert!(matches!(d, engine::Decision::Descend { .. }));
             assert_eq!(count.load(Ordering::Relaxed), 1);
         }
 
-        /// The blacklist comparison is strictly `>`: an estimate equal to the
-        /// threshold descends; one above it skips the subtree.
+        /// Only an estimate strictly above `UNREAD_FACTOR` times the threshold
+        /// skips a subtree unread. Anything below is read up to the threshold.
         #[test]
-        fn blacklist_threshold_is_exclusive() {
+        fn only_far_larger_estimates_skip_unread() {
             let args = make_args(u64::MAX, 100, false);
             let sd = no_shutdown();
             let skip = AHashSet::new();
@@ -532,7 +593,7 @@ mod tests {
                 path: Path::new("/d"),
                 dev: 0,
                 ino: 0,
-                size: 100,
+                size: 1000,
                 count: &stub_count,
             };
             assert!(matches!(
@@ -543,14 +604,14 @@ mod tests {
                     &skip,
                     &eq
                 ),
-                engine::Decision::Descend
+                engine::Decision::Descend { limit: 100 }
             ));
             let above = AtomicU64::new(0);
             let at_gt = engine::DirInfo {
                 path: Path::new("/d"),
                 dev: 0,
                 ino: 0,
-                size: 101,
+                size: 1001,
                 count: &stub_count,
             };
             assert!(matches!(
@@ -621,11 +682,11 @@ mod tests {
             );
         }
 
-        /// A zero `per_entry` (interrupted/degenerate calibration) disables
-        /// flagging and never divides, even with zero thresholds.
+        /// A zero `per_entry` (interrupted/degenerate calibration) never divides
+        /// and never skips, but reading still stops at the threshold.
         #[test]
         fn zero_per_entry_descends_without_flagging() {
-            let args = make_args(0, 0, false);
+            let args = make_args(0, 7, false);
             let sd = no_shutdown();
             let count = AtomicU64::new(0);
             let info = engine::DirInfo {
@@ -642,7 +703,7 @@ mod tests {
                 &AHashSet::new(),
                 &count,
             );
-            assert!(matches!(d, engine::Decision::Descend));
+            assert!(matches!(d, engine::Decision::Descend { limit: 7 }));
             assert_eq!(count.load(Ordering::Relaxed), 1);
         }
 

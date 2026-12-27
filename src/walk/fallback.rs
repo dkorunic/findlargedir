@@ -65,9 +65,10 @@ pub(crate) fn open_dir(
 pub(crate) fn for_each_entry(
     d: DirHandle,
     parent: &Path,
+    limit: u64,
     shutdown: &AtomicBool,
     mut f: impl FnMut(PathBuf, Option<ChildKind>),
-) -> (u64, io::Result<()>) {
+) -> (u64, io::Result<bool>) {
     let mut count = 0;
     for entry in d.0 {
         if shutdown.load(Ordering::Relaxed) {
@@ -78,6 +79,9 @@ pub(crate) fn for_each_entry(
             Err(e) => return (count, Err(e)),
         };
         count += 1;
+        if count > limit {
+            return (count, Ok(false));
+        }
         let kind = entry.file_type().ok().map(map_type);
         // Mirror the unix leaf: don't allocate child paths for entries the
         // walker never traverses.
@@ -86,7 +90,7 @@ pub(crate) fn for_each_entry(
         }
         f(parent.join(entry.file_name()), kind);
     }
-    (count, Ok(()))
+    (count, Ok(true))
 }
 
 pub(crate) fn lstat_kind(
@@ -105,8 +109,9 @@ pub(crate) fn count_entries(
     shutdown: &AtomicBool,
 ) -> io::Result<u64> {
     let dir = open_dir(path, follow, root)?;
-    let (count, res) = for_each_entry(dir, path, shutdown, |_, _| {});
-    res.map(|()| count)
+    let (count, res) =
+        for_each_entry(dir, path, u64::MAX, shutdown, |_, _| {});
+    res.map(|_| count)
 }
 
 fn map_type(ft: std::fs::FileType) -> ChildKind {

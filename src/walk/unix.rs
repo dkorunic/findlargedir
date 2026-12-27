@@ -181,15 +181,17 @@ fn open_chain(
 /// dominate a black hole — and stops the enumeration with `ErrorKind::Interrupted`. Returns the entry
 /// count (every name bar `.`/`..`, traversable or not) — the exact live
 /// count, harvested from the `getdents` pass the descent already pays for —
-/// alongside the enumeration result. On a mid-read error or an early stop the
+/// alongside whether the end was reached: `Ok(false)` once more than `limit`
+/// entries were seen, which bounds the cost of a black hole. On a mid-read error or an early stop the
 /// count covers the entries read up to that point, so the caller reports a
 /// partial count rather than nothing.
 pub(crate) fn for_each_entry(
     d: DirHandle,
     parent: &Path,
+    limit: u64,
     shutdown: &AtomicBool,
     mut f: impl FnMut(PathBuf, Option<ChildKind>),
-) -> (u64, io::Result<()>) {
+) -> (u64, io::Result<bool>) {
     // `Dir::new` adopts the fd directly; `read_from` would fcntl+openat a
     // fresh one (two extra syscalls per directory).
     let dir = match fs::Dir::new(d.0) {
@@ -210,6 +212,9 @@ pub(crate) fn for_each_entry(
             continue;
         }
         count += 1;
+        if count > limit {
+            return (count, Ok(false));
+        }
         let kind = map_type(entry.file_type());
         // Skip entries the walker never traverses before paying for the path
         // allocation; `None` (DT_UNKNOWN) is resolved by the caller via lstat.
@@ -218,7 +223,7 @@ pub(crate) fn for_each_entry(
         }
         f(parent.join(OsStr::from_bytes(bytes)), kind);
     }
-    (count, Ok(()))
+    (count, Ok(true))
 }
 
 /// Resolves a `DT_UNKNOWN` entry's own type via lstat, with the same
@@ -248,8 +253,9 @@ pub(crate) fn count_entries(
     shutdown: &AtomicBool,
 ) -> io::Result<u64> {
     let dir = open_dir(path, follow, root)?;
-    let (count, res) = for_each_entry(dir, path, shutdown, |_, _| {});
-    res.map(|()| count)
+    let (count, res) =
+        for_each_entry(dir, path, u64::MAX, shutdown, |_, _| {});
+    res.map(|_| count)
 }
 
 fn map_type(ft: RFileType) -> Option<ChildKind> {

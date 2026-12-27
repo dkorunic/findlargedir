@@ -197,6 +197,7 @@ fn resolve_calibration(
         );
     }
 
+    calibrator.retry_failed();
     Ok(calibrator.resolve(
         compat::dev(path_metadata),
         cal_dir,

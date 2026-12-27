@@ -34,7 +34,11 @@ pub enum ChildKind {
 
 /// Whether to enumerate a directory's children or skip its subtree entirely.
 pub enum Decision {
-    Descend,
+    /// Enumerate, stopping once more than `limit` entries were seen. Children
+    /// found up to that point are still walked.
+    Descend {
+        limit: u64,
+    },
     Skip,
 }
 
@@ -114,7 +118,8 @@ struct Shared<'a, C, R> {
 /// to enumerate its children. For each directory that *is* enumerated (i.e.
 /// `Decision::Descend`), `report` is then called once with the directory's
 /// entry count, harvested for free from that same enumeration, and whether that
-/// count is complete (false if the read failed or was interrupted mid-way). Skipped subtrees are never read, so `report` never
+/// count is complete (false if the read failed, was interrupted, or hit the
+/// limit `classify` set). Skipped subtrees are never read, so `report` never
 /// fires for them. Non-directory entries are ignored; stat/open failures drop
 /// that directory and are counted in `stats`. Directories nested past
 /// `PATH_MAX` are still reached on unix: the leaf falls back to component-wise
@@ -129,8 +134,8 @@ pub fn walk_dirs<C, R>(
     classify: C,
     report: R,
 ) where
-    C: Fn(DirInfo) -> Decision + Sync,
-    R: Fn(&Path, u64, u64, u64, bool) + Sync,
+    C: Fn(&DirInfo) -> Decision + Sync,
+    R: Fn(&DirInfo, u64, bool) + Sync,
 {
     // The thread budget is total, not worker-only: one thread is reserved
     // for coordination (calibration, output, progress), so N threads spawn
@@ -182,8 +187,8 @@ pub fn walk_dirs<C, R>(
 
 fn run_worker<C, R>(local: &Worker<Task>, shared: &Shared<C, R>)
 where
-    C: Fn(DirInfo) -> Decision + Sync,
-    R: Fn(&Path, u64, u64, u64, bool) + Sync,
+    C: Fn(&DirInfo) -> Decision + Sync,
+    R: Fn(&DirInfo, u64, bool) + Sync,
 {
     let backoff = Backoff::new();
     loop {
@@ -234,8 +239,8 @@ fn find_task(
 
 fn process<C, R>(task: &Task, local: &Worker<Task>, shared: &Shared<C, R>)
 where
-    C: Fn(DirInfo) -> Decision + Sync,
-    R: Fn(&Path, u64, u64, u64, bool) + Sync,
+    C: Fn(&DirInfo) -> Decision + Sync,
+    R: Fn(&DirInfo, u64, bool) + Sync,
 {
     // Decide from a single stat before opening — this is what lets a black-hole
     // subtree be skipped without ever reading it. A stat failure (permissions,
@@ -268,15 +273,10 @@ where
     let count = |p: &Path| {
         platform::count_entries(p, task.follow, shared.root, shared.shutdown)
     };
-    if let Decision::Skip = (shared.classify)(DirInfo {
-        path: &task.path,
-        dev,
-        ino,
-        size,
-        count: &count,
-    }) {
+    let dir_info = DirInfo { path: &task.path, dev, ino, size, count: &count };
+    let Decision::Descend { limit } = (shared.classify)(&dir_info) else {
         return;
-    }
+    };
 
     let Ok(dir) = platform::open_dir(&task.path, task.follow, shared.root)
     else {
@@ -299,6 +299,7 @@ where
     let (entries, read_result) = platform::for_each_entry(
         dir,
         &task.path,
+        limit,
         shared.shutdown,
         |path, kind| {
             let kind = match kind {
@@ -329,7 +330,7 @@ where
         shared.stats.read_errors.fetch_add(1, Ordering::Relaxed);
     }
 
-    (shared.report)(&task.path, ino, size, entries, read_result.is_ok());
+    (shared.report)(&dir_info, entries, matches!(read_result, Ok(true)));
 }
 
 #[cfg(test)]
@@ -339,6 +340,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    const DESCEND: Decision = Decision::Descend { limit: u64::MAX };
 
     fn collect(root: &Path, threads: usize, follow: bool) -> Vec<PathBuf> {
         let sink = Mutex::new(Vec::new());
@@ -351,9 +354,9 @@ mod tests {
             &WalkStats::default(),
             |info| {
                 sink.lock().unwrap().push(info.path.to_path_buf());
-                Decision::Descend
+                DESCEND
             },
-            |_, _, _, _, _| {},
+            |_, _, _| {},
         );
         sink.into_inner().unwrap()
     }
@@ -440,11 +443,11 @@ mod tests {
                 if info.path.ends_with("big") {
                     Decision::Skip
                 } else {
-                    Decision::Descend
+                    DESCEND
                 }
             },
-            |path, _, _, _, _| {
-                reports.lock().unwrap().push(path.to_path_buf());
+            |info, _, _| {
+                reports.lock().unwrap().push(info.path.to_path_buf());
             },
         );
         let got = sink.into_inner().unwrap();
@@ -471,9 +474,9 @@ mod tests {
             &WalkStats::default(),
             |info| {
                 sink.lock().unwrap().push(info.path.to_path_buf());
-                Decision::Descend
+                DESCEND
             },
-            |_, _, _, _, _| {},
+            |_, _, _| {},
         );
         // Workers see shutdown at the top of the loop and return at once.
         assert!(sink.into_inner().unwrap().is_empty());
@@ -502,11 +505,11 @@ mod tests {
                 if info.path == tmp.path() {
                     shutdown.store(true, Ordering::SeqCst);
                 }
-                Decision::Descend
+                DESCEND
             },
-            |path, _, _, n, complete| {
+            |info, n, complete| {
                 assert!(!complete, "a cut-short count must say so");
-                reports.lock().unwrap().push((path.to_path_buf(), n));
+                reports.lock().unwrap().push((info.path.to_path_buf(), n));
             },
         );
         let got = reports.into_inner().unwrap();
@@ -516,6 +519,29 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, tmp.path());
         assert!(got[0].1 <= 1);
+    }
+
+    /// Enumeration stops one entry past the limit and says the count is
+    /// partial; a directory holding exactly `limit` entries is read in full.
+    #[test]
+    fn enumeration_stops_past_limit() {
+        let tmp = TempDir::new().unwrap();
+        for i in 0..10 {
+            std::fs::write(tmp.path().join(format!("f{i}")), b"x").unwrap();
+        }
+        for (limit, expected) in [(3, (4, false)), (10, (10, true))] {
+            let got = Mutex::new(None);
+            walk_dirs(
+                tmp.path(),
+                2,
+                false,
+                &AtomicBool::new(false),
+                &WalkStats::default(),
+                |_| Decision::Descend { limit },
+                |_, n, complete| *got.lock().unwrap() = Some((n, complete)),
+            );
+            assert_eq!(got.into_inner().unwrap(), Some(expected));
+        }
     }
 
     /// Idle workers must end up sleeping, not spinning, while another worker is
@@ -581,8 +607,8 @@ mod tests {
             false,
             &shutdown,
             &stats,
-            |_| Decision::Descend,
-            |_, _, _, _, _| {},
+            |_| DESCEND,
+            |_, _, _| {},
         );
         // Restore so the TempDir cleanup can't trip on the mode.
         std::fs::set_permissions(
@@ -617,9 +643,13 @@ mod tests {
             false,
             &shutdown,
             &WalkStats::default(),
-            |_| Decision::Descend,
-            |path, ino, _, n, _| {
-                reports.lock().unwrap().push((path.to_path_buf(), ino, n));
+            |_| DESCEND,
+            |info, n, _| {
+                reports.lock().unwrap().push((
+                    info.path.to_path_buf(),
+                    info.ino,
+                    n,
+                ));
             },
         );
 
@@ -708,8 +738,8 @@ mod tests {
             true,
             &shutdown,
             &stats,
-            |_| Decision::Descend,
-            |_, _, _, _, _| {},
+            |_| DESCEND,
+            |_, _, _| {},
         );
         assert_eq!(stats.loop_hits.load(Ordering::Relaxed), 1);
     }

@@ -25,16 +25,20 @@ multi-million-entry directory can wedge a process in uninterruptible sleep —
   filesystem to learn that filesystem's bytes-per-entry inode growth ratio.
 . *Parallel walk.* It walks the tree with its own work-stealing engine,
   visiting directories only. A directory whose *estimated* entry count (from
-  its inode size and the calibrated ratio) exceeds the blacklist threshold is
-  reported and its subtree is *skipped unread*. Every directory that is read is
-  additionally reported on its *exact* live entry count, harvested for free
-  from the same enumeration the walk already performs.
+  its inode size and the calibrated ratio) exceeds ten times the blacklist
+  threshold is reported and its subtree is *skipped unread*. Every other
+  directory is read, but no further than the blacklist threshold: below it the
+  *exact* entry count is known, past it the directory is reported as holding
+  "at least" that many.
 
 Each _PATH_ must be an existing directory. A _PATH_ nested inside an earlier
 _PATH_ is skipped rather than scanned twice, unless it is on a separate mount
 that the earlier scan did not cross. By default symbolic links are
 not followed and mount points are not crossed. The thread budget defaults to
 the logical CPU count, with one thread reserved for coordination (see *-x*).
+
+A large directory reached by several paths (bind mounts, or symbolic links with
+*-f*) is reported once, with a note counting the other paths.
 
 Directories nested deeper than PATH_MAX are still traversed on Unix, by
 descending component-by-component from the scan root's file descriptor.
@@ -45,7 +49,7 @@ Calibration writes to the target filesystem, so *findlargedir* generally needs
 to run as a user who can create files there (often *root*). Where calibration is
 impossible (read-only, no permission, out of inodes) a built-in ratio is used
 for ext2/3/4, XFS, btrfs, ZFS, tmpfs and APFS; other filesystem types are
-scanned with flagging disabled, reading large directories in full. *-i* skips
+never skipped by size, and only the read limit applies. *-i* skips
 calibration entirely. Each filesystem is calibrated at most once per run.
 
 # OPTIONS
@@ -77,20 +81,22 @@ calibration entirely. Each filesystem is calibrated at most once per run.
 ## Detection thresholds
 
 *-A*, *--alert-threshold* _N_
-	Report a directory whose entry count reaches _N_ as a yellow alert, judged
-	on the *exact* count of every directory that is read. Default: _10000_.
+	Report a directory holding more than _N_ entries as a yellow alert, judged
+	on the entries actually counted. Default: _10000_.
 	Must be strictly less than the blacklist threshold.
 
 *-B*, *--blacklist-threshold* _N_
-	Report a directory whose count reaches _N_ as a red offender and *skip its
-	subtree unread*. The skip decision uses the pre-read size estimate,
-	which past deletions and long entry names inflate and short names deflate.
+	Report a directory holding more than _N_ entries as a red offender and
+	*stop reading it* there; subdirectories listed later are not scanned. A
+	directory estimated at more than ten times _N_ is not opened at all. The
+	estimate comes from the directory's size, which past deletions and long
+	entry names inflate and short names deflate.
 	Default: _100000_.
 
 *-a*, *--accurate*
-	For blacklisted (skipped) directories only, perform an explicit entry count
-	instead of reporting the estimate, accepting the extra cost. Directories
-	that are descended are always reported on their exact count regardless.
+	Count directories over the blacklist threshold in full instead of stopping
+	there or reporting the estimate, accepting the extra cost. Smaller
+	directories are always reported on their exact count regardless.
 
 ## Calibration
 

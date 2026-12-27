@@ -35,10 +35,11 @@ filesystem to learn that filesystem'\&s bytes\-per\-entry inode growth ratio.\&
 .IP 2. 4
 \fBParallel walk.\&\fR It walks the tree with its own work\-stealing engine,
 visiting directories only.\& A directory whose \fBestimated\fR entry count (from
-its inode size and the calibrated ratio) exceeds the blacklist threshold is
-reported and its subtree is \fBskipped unread\fR.\& Every directory that is read is
-additionally reported on its \fBexact\fR live entry count, harvested for free
-from the same enumeration the walk already performs.\&
+its inode size and the calibrated ratio) exceeds ten times the blacklist
+threshold is reported and its subtree is \fBskipped unread\fR.\& Every other
+directory is read, but no further than the blacklist threshold: below it the
+\fBexact\fR entry count is known, past it the directory is reported as holding
+"at least" that many.\&
 .PD
 .PP
 Each \fIPATH\fR must be an existing directory.\& A \fIPATH\fR nested inside an earlier
@@ -46,6 +47,9 @@ Each \fIPATH\fR must be an existing directory.\& A \fIPATH\fR nested inside an e
 that the earlier scan did not cross.\& By default symbolic links are
 not followed and mount points are not crossed.\& The thread budget defaults to
 the logical CPU count, with one thread reserved for coordination (see \fB\-x\fR).\&
+.PP
+A large directory reached by several paths (bind mounts, or symbolic links with
+\fB\-f\fR) is reported once, with a note counting the other paths.\&
 .PP
 Directories nested deeper than PATH_MAX are still traversed on Unix, by
 descending component\-by\-component from the scan root'\&s file descriptor.\&
@@ -56,7 +60,7 @@ Calibration writes to the target filesystem, so \fBfindlargedir\fR generally nee
 to run as a user who can create files there (often \fBroot\fR).\& Where calibration is
 impossible (read\-only, no permission, out of inodes) a built\-in ratio is used
 for ext2/3/4, XFS, btrfs, ZFS, tmpfs and APFS; other filesystem types are
-scanned with flagging disabled, reading large directories in full.\& \fB\-i\fR skips
+never skipped by size, and only the read limit applies.\& \fB\-i\fR skips
 calibration entirely.\& Each filesystem is calibrated at most once per run.\&
 .PP
 .SH OPTIONS
@@ -99,24 +103,26 @@ reached through, not by the link'\&s target.\&
 .PP
 \fB\-A\fR, \fB\-\-alert\-threshold\fR \fIN\fR
 .RS 4
-Report a directory whose entry count reaches \fIN\fR as a yellow alert, judged
-on the \fBexact\fR count of every directory that is read.\& Default: \fI10000\fR.\&
+Report a directory holding more than \fIN\fR entries as a yellow alert, judged
+on the entries actually counted.\& Default: \fI10000\fR.\&
 Must be strictly less than the blacklist threshold.\&
 .PP
 .RE
 \fB\-B\fR, \fB\-\-blacklist\-threshold\fR \fIN\fR
 .RS 4
-Report a directory whose count reaches \fIN\fR as a red offender and \fBskip its
-subtree unread\fR.\& The skip decision uses the pre\-read size estimate,
-which past deletions and long entry names inflate and short names deflate.\&
+Report a directory holding more than \fIN\fR entries as a red offender and
+\fBstop reading it\fR there; subdirectories listed later are not scanned.\& A
+directory estimated at more than ten times \fIN\fR is not opened at all.\& The
+estimate comes from the directory'\&s size, which past deletions and long
+entry names inflate and short names deflate.\&
 Default: \fI100000\fR.\&
 .PP
 .RE
 \fB\-a\fR, \fB\-\-accurate\fR
 .RS 4
-For blacklisted (skipped) directories only, perform an explicit entry count
-instead of reporting the estimate, accepting the extra cost.\& Directories
-that are descended are always reported on their exact count regardless.\&
+Count directories over the blacklist threshold in full instead of stopping
+there or reporting the estimate, accepting the extra cost.\& Smaller
+directories are always reported on their exact count regardless.\&
 .PP
 .RE
 .SS Calibration

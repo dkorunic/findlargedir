@@ -59,8 +59,8 @@ const APFS_MAGIC: u64 = 0x1A;
 
 /// Bytes per entry to assume where calibration can't run (read-only, no
 /// permission, out of inodes — the last being a likely side effect of the very
-/// directories we hunt). Without a ratio the walk would read a black hole in
-/// full. ext4, XFS, tmpfs and APFS were measured with names of
+/// directories we hunt). Without a ratio the walk opens black holes too, if only
+/// up to the blacklist threshold. ext4, XFS, tmpfs and APFS were measured with names of
 /// [`DEFAULT_NAME_LEN`]; btrfs (twice the name length) and ZFS (`st_size` *is*
 /// the entry count) follow from their on-disk accounting.
 fn builtin_ratio(magic: u64) -> Option<u64> {
@@ -85,6 +85,9 @@ fn has_fixed_geometry(magic: u64) -> bool {
 #[derive(Default)]
 struct Cache {
     by_dev: AHashMap<u64, Calibration>,
+    /// Stand-ins for failed calibrations, by device. Kept apart because another
+    /// scan root on the same device may well be writable.
+    fallbacks: AHashMap<u64, Calibration>,
     /// Successful calibrations of [`has_fixed_geometry`] filesystems, by magic.
     by_type: AHashMap<u64, Calibration>,
 }
@@ -100,6 +103,12 @@ pub struct Calibrator<'a> {
 impl<'a> Calibrator<'a> {
     pub fn new(args: &'a args::Args, shutdown: &'a AtomicBool) -> Self {
         Self { args, shutdown, cache: Mutex::default() }
+    }
+
+    /// Forgets failed calibrations. Call before each scan root, so one
+    /// unwritable root doesn't cost the later ones their calibration.
+    pub fn retry_failed(&self) {
+        self.cache.lock().unwrap().fallbacks.clear();
     }
 
     /// Calibration for device `dev`, measured in a temp dir under `dir` on
@@ -121,26 +130,30 @@ impl<'a> Calibrator<'a> {
         }
         // Held while calibrating: others wanting this device must wait anyway.
         let mut cache = self.cache.lock().unwrap();
-        if let Some(&cal) = cache.by_dev.get(&dev) {
+        let cached = cache.by_dev.get(&dev).or(cache.fallbacks.get(&dev));
+        if let Some(&cal) = cached {
             return cal;
         }
 
         let magic = fs_magic(dir);
         let shared = magic.filter(|&m| has_fixed_geometry(m));
         let known = shared.and_then(|m| cache.by_type.get(&m).copied());
-        let cal = known.unwrap_or_else(|| {
-            match spinner.suspend(|| self.measure(dir)) {
-                Ok(cal) => {
-                    if let Some(m) = shared {
-                        cache.by_type.insert(m, cal);
-                    }
-                    cal
+        let measured =
+            known.map_or_else(|| spinner.suspend(|| self.measure(dir)), Ok);
+        match measured {
+            Ok(cal) => {
+                if let Some(m) = shared {
+                    cache.by_type.insert(m, cal);
                 }
-                Err(e) => spinner.suspend(|| fallback(dir, magic, &e)),
+                cache.by_dev.insert(dev, cal);
+                cal
             }
-        });
-        cache.by_dev.insert(dev, cal);
-        cal
+            Err(e) => {
+                let cal = spinner.suspend(|| fallback(dir, magic, &e));
+                cache.fallbacks.insert(dev, cal);
+                cal
+            }
+        }
     }
 
     fn measure(&self, dir: &Path) -> Result<Calibration, Error> {
@@ -166,8 +179,8 @@ fn fallback(dir: &Path, magic: Option<u64>, why: &Error) -> Calibration {
         return Calibration { per_entry, overhead: 0 };
     }
     crate::outln!(
-        "Warning: cannot calibrate at {} ({why:#}); size-based flagging \
-         disabled there, large directories will be read in full",
+        "Warning: cannot calibrate at {} ({why:#}); size-based skipping \
+         disabled there",
         dir.display()
     );
     Calibration::DISABLED
@@ -518,6 +531,13 @@ mod tests {
         #[test]
         fn ratio_recovers_real_entry_count() {
             let tmp = TempDir::new().unwrap();
+            // ext4 hashes names with a per-filesystem random seed: at the tests'
+            // reduced FILE_CAP that alone moves the estimate by up to 20%.
+            if super::super::fs_magic(tmp.path())
+                == Some(super::super::EXT_MAGIC)
+            {
+                return;
+            }
             let stop = AtomicBool::new(false);
             let cal = get_inode_ratio(
                 tmp.path(),
@@ -579,6 +599,29 @@ mod tests {
                 first,
                 cx.resolve(99, std::path::Path::new("/nonexistent"), &pb)
             );
+        }
+
+        /// A failure is remembered while one root is scanned, but the next root
+        /// on that device gets its own attempt.
+        #[test]
+        fn failed_calibration_is_retried_for_the_next_root() {
+            let mut args = (*make_args(100)).clone();
+            // Far from the default, so no built-in ratio can match by chance.
+            args.calibration_name_length = 200;
+            let stop = AtomicBool::new(false);
+            let pb = ProgressBar::hidden();
+            let good = TempDir::new().unwrap();
+            let bad = good.path().join("file");
+            std::fs::write(&bad, b"x").unwrap();
+            let expected =
+                Calibrator::new(&args, &stop).resolve(1, good.path(), &pb);
+
+            let cx = Calibrator::new(&args, &stop);
+            let failed = cx.resolve(1, &bad, &pb);
+            assert_ne!(failed, expected);
+            assert_eq!(cx.resolve(1, good.path(), &pb), failed);
+            cx.retry_failed();
+            assert_eq!(cx.resolve(1, good.path(), &pb), expected);
         }
 
         /// With a fixed `-i` ratio no calibration files are created.

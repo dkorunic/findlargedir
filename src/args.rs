@@ -30,10 +30,10 @@ pub struct Args {
     /// Calibration filename length, matched to typical entries (1..=255)
     pub calibration_name_length: usize,
 
-    /// Alert threshold count (print the estimate)
+    /// Alert threshold count (print the directory)
     pub alert_threshold: u64,
 
-    /// Blacklist threshold count (print the estimate and stop deeper scan)
+    /// Blacklist threshold count (stop reading the directory past it)
     pub blacklist_threshold: u64,
 
     /// Total thread budget (2..=65535); one thread is reserved for
@@ -269,11 +269,11 @@ fn print_help() {
         crate::calibrate::DEFAULT_NAME_LEN
     );
     outln!(
-        "  -A, --alert-threshold <N>          Alert threshold count (print the estimate) [default: {}]",
+        "  -A, --alert-threshold <N>          Alert threshold count (print the directory) [default: {}]",
         crate::walk::ALERT_COUNT
     );
     outln!(
-        "  -B, --blacklist-threshold <N>      Blacklist threshold count (print the estimate and stop deeper scan) [default: {}]",
+        "  -B, --blacklist-threshold <N>      Blacklist threshold count (stop reading the directory past it) [default: {}]",
         crate::walk::BLACKLIST_COUNT
     );
     outln!(

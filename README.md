@@ -16,16 +16,17 @@ Such directories mostly **cannot shrink back** even after their contents are cle
 
 The program identifies these directories using **calibration** — it creates files (in order, up to a fixed budget) in a temporary directory on the target filesystem and fits a line to how the directory's inode size grows, recovering that filesystem's marginal bytes-per-entry cost and fixed overhead. Calibration is deterministic: repeated runs on the same filesystem produce the same ratio.
 
-It then uses that ratio to **estimate** each directory's entry count from a single `O(1)` `stat`, so it can decide whether to descend a directory or **skip** an entire subtree — without ever performing the expensive full directory read that would freeze the process on a black hole. Crucially, every directory it *does* descend into is reported with its **exact** entry count, harvested for free from the traversal the walk already performs; the size estimate is reserved for the skip decision and for reporting the skipped subtrees (as a size-based estimate: past deletions and names longer than the calibrated ones inflate it, shorter names deflate it). While many tools exist to scan filesystems (`find`, `du`, `ncdu`, etc.), none of them use heuristics to skip expensive lookups because they are designed for **full accuracy**. This tool is instead designed to use heuristics and alert on problems **without getting stuck** on the very directories it is trying to find.
+It then uses that ratio to **estimate** each directory's entry count from a single `O(1)` `stat`, so it can decide whether to descend a directory or **skip** an entire subtree — without ever performing the expensive full directory read that would freeze the process on a black hole. Only a directory estimated at more than **10 times** the blacklist threshold is skipped this way. Every other directory is read, but **no further than the threshold**: below it you get the **exact** entry count, harvested for free from the traversal, and past it "at least" the threshold plus the size-based figure. The estimate alone is never trusted with a borderline directory (it is only approximate: past deletions and names longer than the calibrated ones inflate it, shorter names deflate it). While many tools exist to scan filesystems (`find`, `du`, `ncdu`, etc.), none of them use heuristics to skip expensive lookups because they are designed for **full accuracy**. This tool is instead designed to use heuristics and alert on problems **without getting stuck** on the very directories it is trying to find.
 
-By default, the program **does not follow symlinks** (use `-f` to enable). Calibration needs **read/write permissions** to create temporary files and measure the resulting inode size; a filesystem that **cannot be calibrated** (read-only, no permission, out of inodes) falls back to a built-in bytes-per-entry ratio for ext2/3/4, XFS, btrfs, ZFS, tmpfs and APFS; on any other type it is scanned without size-based flagging, so large directories there are read in full. When crossing mount points (`-m`/`--cross-filesystem`), **each filesystem is calibrated separately**, since per-entry geometry differs across filesystem types. A filesystem is calibrated at most once per run, however many `<PATH>`s share it.
+By default, the program **does not follow symlinks** (use `-f` to enable). Calibration needs **read/write permissions** to create temporary files and measure the resulting inode size; a filesystem that **cannot be calibrated** (read-only, no permission, out of inodes) falls back to a built-in bytes-per-entry ratio for ext2/3/4, XFS, btrfs, ZFS, tmpfs and APFS; on any other type nothing is skipped by size, and only the read limit applies. When crossing mount points (`-m`/`--cross-filesystem`), **each filesystem is calibrated separately**, since per-entry geometry differs across filesystem types. A filesystem is calibrated at most once per run, however many `<PATH>`s share it.
 
 ![Demo](demo.gif)
 
 ## Caveats
 
 - Calibration needs read/write privileges on each filesystem being tested: a temporary directory of small files is created and cleaned up afterwards. Where that is impossible a built-in ratio for the filesystem type is used, and with `-i` a fixed ratio is used and nothing is written.
-- Accurate mode (`-a`) only changes how *blacklisted* (skipped) directories are reported — it reads them in full to get an exact count, which can stall the process on a true black hole. Directories that are scanned are already counted exactly without it.
+- Accurate mode (`-a`) reads directories past the blacklist threshold in full to get an exact count, which can stall the process on a true black hole. Directories below the threshold are counted exactly without it.
+- Without `-a`, subdirectories listed after the point where reading stopped are not scanned.
 
 ## Usage
 
@@ -44,8 +45,8 @@ Options:
   -m, --cross-filesystem             Cross mount points (calibrate each filesystem)
   -c, --calibration-count <N>        Calibration batch size (raised to a 1000-file minimum) [default: 100]
   -n, --calibration-name-length <N>  Calibration filename length (1..=255) [default: 24]
-  -A, --alert-threshold <N>          Alert threshold count (print the estimate) [default: 10000]
-  -B, --blacklist-threshold <N>      Blacklist threshold count (print the estimate and stop deeper scan) [default: 100000]
+  -A, --alert-threshold <N>          Alert threshold count (print the directory) [default: 10000]
+  -B, --blacklist-threshold <N>      Blacklist threshold count (stop reading the directory past it) [default: 100000]
   -x, --threads <N>                  Total thread budget; one is reserved for coordination, N-1 workers scan (2..=65535) [default: CPUs]
   -p, --updates <SECONDS>            Seconds between status updates, set to 0 to disable [default: 20]
   -i, --size-inode-ratio <N>         Skip calibration and use this bytes-per-entry ratio directly [default: 0]
@@ -55,9 +56,11 @@ Options:
   -V, --version                      Print version
 ```
 
-**Accurate mode** (`-a`) only affects directories that are *blacklisted and skipped*: instead of reporting them from the size estimate, it reads them in full (`readdir`) to get an exact count. Be aware this is exactly the operation that can stall the process for extended periods on a true black hole. Directories that are actually scanned are already reported with exact counts, so `-a` is rarely needed.
+**Accurate mode** (`-a`) only affects directories *over the blacklist threshold*: instead of stopping there, or skipping them on the size estimate, it reads them in full (`readdir`) to get an exact count. Be aware this is exactly the operation that can stall the process for extended periods on a true black hole. Smaller directories are already reported with exact counts, so `-a` is rarely needed.
 
 **One-filesystem mode** (`-o`) prevents the scan from descending into mounted filesystems, similar to `find -xdev`. It is enabled by default, so `-o` is only ever explicit. Passing `-m`/`--cross-filesystem` instead scans across mount points; each distinct filesystem encountered is then calibrated separately, and its calibration is cached for the rest of the run. btrfs subvolumes and tmpfs mounts share one calibration per type.
+
+**Aliases**: a large directory reached by several paths (bind mounts, or symlinks under `-f`) is reported once, with a note counting the other paths.
 
 **Deep trees** past `PATH_MAX` are still traversed on Unix: the walker descends component-by-component from the scan root's file descriptor when a full path becomes unusable. Directories that cannot be stat'ed or opened (permissions, races) are counted and summarised at the end of each scan.
 
